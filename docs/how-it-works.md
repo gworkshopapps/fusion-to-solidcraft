@@ -13,7 +13,7 @@
    Fusion's numbers (volume and centre of mass).
 4. **Fallback.** If a step doesn't map, or its bodies don't match, Fusion's own result for that
    step is exported as STEP and imported in its place. Steps before and after it keep their
-   history.
+   history. A design with no timeline is one such step: all of its geometry.
 5. **Finish.** Bodies are moved into their components and copies are placed. Appearances,
    materials and visibility are applied. The design is saved, with a `.report.txt` beside it.
 
@@ -38,3 +38,18 @@ reads Fusion timelines.
 - A rectangular pattern's direction entity can point opposite to the direction Fusion actually
   uses.
 - For a two-sided extrude, the solid lies between the two ends.
+
+## SolidCraft notes
+
+- The agent tools were renamed along the way: `execute` became `call_command`, and `save` and
+  `undo` became the commands `file.save` and `edit.undo`. `build.py` asks which tools there are
+  and uses either set.
+- Designs are `.sc` files now; `.solidcraft` files still open.
+- `file.insert_step` makes a component for each import. The imports are kept in one component,
+  and come in with `link: false`, so the STEP files aren't needed afterwards.
+- A sketch point drawn exactly on an existing point isn't made; the reply names the existing one,
+  and later constraints use that.
+- SolidCraft 0.53 builds one body from several touching sketch regions at once, but later cuts on
+  that body fail ("SMLib's result is not a closed solid"), and some such extrudes are refused
+  ("Face has Coincident Edges"). Extruding one region at a time and joining the pieces avoids
+  both, so new bodies from several regions are built that way.

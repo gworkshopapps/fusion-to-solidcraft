@@ -31,9 +31,9 @@
 <div id="summary"></div>
 <div id="log"></div>
 <div class="buttons" id="buttons">
-  <button onclick="send('open')">Open in SolidCraft</button>
-  <button onclick="send('report')">Show report</button>
-  <button onclick="send('folder')">Show folder</button>
+  <button id="b-open" onclick="send('open')">Open in SolidCraft</button>
+  <button id="b-report" onclick="send('report')">Show report</button>
+  <button id="b-folder" onclick="send('folder')">Show folder</button>
 </div>
 <script>
   function send(action) { adsk.fusionSendData(action, "{}"); }
@@ -51,7 +51,12 @@
     });
     if (m.reset) { $("log").innerHTML = ""; $("summary").style.display = "none"; $("buttons").style.display = "none"; }
     if (m.summary) { $("summary").textContent = m.summary; $("summary").style.display = "block"; }
-    if (m.done) $("buttons").style.display = "flex";
+    if (m.done) {
+      $("buttons").style.display = "flex";
+      ["open", "report", "folder"].forEach(function (k) {
+        $("b-" + k).style.display = !m.buttons || m.buttons.indexOf(k) >= 0 ? "" : "none";
+      });
+    }
   }
   window.fusionJavaScriptHandler = {
     handle: function (action, data) {

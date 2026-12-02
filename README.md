@@ -4,7 +4,8 @@ A Fusion add-in that exports the open design to [SolidCraft](https://github.com/
 **with its history**. The export keeps parameters, sketches (with constraints and dimensions) and
 features as an editable timeline, along with components, appearances and materials.
 
-One click in Fusion. You don't need to save `.f3d` files first.
+One click in Fusion. You don't need to save `.f3d` files first. A second button exports every
+design of a project in one go.
 
 | In Fusion | Exported to SolidCraft |
 |---|---|
@@ -31,23 +32,46 @@ More detail: [docs/how-it-works.md](docs/how-it-works.md).
 ## Install
 
 1. Install SolidCraft. The add-in needs `solidcraft-cli`, which comes with the app, and finds it
-   on its own. If it can't, it asks once.
-2. Download this repository (Code → Download ZIP) and unzip it.
+   on its own. If it can't, it asks once. It is tested with SolidCraft 0.53 and 0.54, and still
+   works with releases from before designs became `.sc` files (it then writes `.solidcraft`).
+2. Download `ExportToSolidCraft-<version>.zip` from the
+   [latest release](https://github.com/fitb-greg/fusion-to-solidcraft/releases/latest) and unzip it.
 3. In Fusion, press **Shift+S** and open the **Add-Ins** tab. Click **+** and pick the
    `ExportToSolidCraft` folder. Select it, click **Run**, and tick **Run on Startup** if you want
    it every time.
 
 ## Use
 
-1. Open a design. It must be parametric, with a timeline.
+1. Open a design.
 2. Click **Utilities → Export to SolidCraft** and choose where to save.
 3. A status window shows each step as it is read and built, how many steps keep their history,
    and which ones come in as Fusion's result. When the export finishes it has buttons to open the
    result in SolidCraft, show the report, or show the folder. The report is saved beside the design
    as `<name>.report.txt`.
 
-Linked designs are exported as their own `.solidcraft` files and linked the same way.
-Fusion's window is busy while the export runs. Large designs take a few minutes.
+Linked designs are exported as their own SolidCraft designs and linked the same way.
+Fusion's window is busy while the export runs. Large designs take a few minutes. Your Fusion
+design is only read: the timeline is put back where it was and nothing is saved.
+
+A design with no timeline (direct modelling) has no history to carry over. It comes over as its
+bodies, in their components, with their names, materials and appearances.
+
+### A whole project
+
+**Utilities → Export Project to SolidCraft** exports every design of a project, or of all your
+projects:
+
+1. Pick the project. Leave **Skip designs already exported** on to continue a run you stopped.
+   **Also save .f3d and .step copies** writes Fusion's own archive and a STEP of each design
+   beside the SolidCraft one.
+2. Choose a folder. Designs are saved in folders that mirror Fusion's:
+   `<folder>/<project>/<folders>/<design>.sc`, each with its report.
+3. Each design is opened, exported and closed again without saving. `export-summary.txt` in the
+   folder gets one line per design as it goes: with history, geometry only (and why), skipped, or
+   failed.
+
+If a design's history can't be converted at all, that design comes over as geometry only and the
+run goes on.
 
 ## What carries over
 
@@ -69,7 +93,8 @@ Fusion's window is busy while the export runs. Large designs take a few minutes.
 - Feet-and-inch expressions such as `1'-6 1/2"`
 
 Each of these is checked against Fusion as it is built. SolidCraft can't build every fillet or
-mirror yet; those steps come in as Fusion's result.
+mirror yet; those steps come in as Fusion's result. The solids of such steps are kept in one
+component, **From Fusion (no history)**, until they are moved into their own.
 
 **Not mapped yet** (these come in as Fusion's result): hole, patterns along a path, patterns of
 features, sweeps along closed paths, delete face, base features, and sheet metal.
@@ -81,9 +106,9 @@ features, sweeps along closed paths, delete face, base features, and sheet metal
 - 311-step assembly with 85 components and a linked design: about 300 steps keep their history.
   The rest are a sweep and nine splits that SolidCraft can't reproduce yet. All final bodies
   match Fusion.
-- 128-step multi-body part with lofts, sweeps, fillets and mirrors: 100 steps keep their history.
-  The other 28 are mostly fillets and mirrors SolidCraft can't build yet. All final bodies match
-  Fusion.
+- 128-step multi-body part with lofts, sweeps, fillets and mirrors: 109 steps keep their history
+  with SolidCraft 0.53. The other 19 are mostly fillets and mirrors SolidCraft can't build yet. All
+  final bodies match Fusion.
 
 ## Command line (development)
 
@@ -93,7 +118,7 @@ Fusion that runs Python sent to `127.0.0.1:7654/execute`, with a token read from
 
 ```sh
 dev/fx_extract.sh "My design" my-design.json      # read the open design's timeline
-python3 ExportToSolidCraft/build.py my-design.json out/my-design.solidcraft --fusion
+python3 ExportToSolidCraft/build.py my-design.json out/my-design.sc --fusion
 ```
 
 `--fusion` lets a step that doesn't match fall back to Fusion's result. `--cli PATH` picks the
@@ -105,8 +130,8 @@ python3 ExportToSolidCraft/build.py my-design.json out/my-design.solidcraft --fu
 python3 -m unittest discover tests
 ```
 
-The build test converts the demo with `solidcraft-cli` and checks that it matches Fusion. It is
-skipped if `solidcraft-cli` isn't found.
+The build tests convert the demo with `solidcraft-cli` (on `PATH`, or `SOLIDCRAFT_CLI`) and check
+that it matches Fusion. They are skipped if `solidcraft-cli` isn't found.
 
 ## Notes
 

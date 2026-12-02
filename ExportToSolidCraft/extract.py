@@ -852,7 +852,9 @@ def placements(design):
     return out
 
 
-def extract(design, start=0, stop=None, sketches=None, rollback=True):
+def extract(design, start=0, stop=None, sketches=None, rollback=True, on_step=None):
+    """Timeline steps [start, stop). `on_step(index, name)` is called before each one is read;
+    when it raises (a cancel), the timeline is put back as it was."""
     tl = design.timeline
     marker = tl.markerPosition
     stop = tl.count if stop is None else min(stop, tl.count)
@@ -861,6 +863,8 @@ def extract(design, start=0, stop=None, sketches=None, rollback=True):
     try:
         for i in range(start, stop):
             item = tl.item(i)
+            if on_step:
+                on_step(i, item.name)
             step = {"index": i, "name": item.name, "suppressed": item.isSuppressed}
             try:
                 # Inputs are read with the model as it was before this step; an occurrence only
@@ -912,6 +916,21 @@ def extract(design, start=0, stop=None, sketches=None, rollback=True):
     return {"steps": steps, "sketches": sketches}
 
 
+def read_design(design, name, on_step=None, history=True):
+    """The whole design as build.py takes it. Without `history` (a design with no timeline, or
+    one whose history can't be converted) one step stands for all of Fusion's geometry, which
+    then comes in as solids."""
+    data = {"document": name, "units": design.unitsManager.defaultLengthUnits, "parameters": parameters(design),
+            "occurrences": components(design), "count": 0, "steps": []}
+    if history:
+        data["count"] = design.timeline.count
+        data["steps"] = extract(design, 0, None, {}, on_step=on_step)["steps"]
+    else:
+        data["steps"] = [{"index": 0, "name": "Geometry", "type": "Geometry", "suppressed": False, "after": bodies_now(design)}]
+    data["looks"] = looks(design)
+    return data
+
+
 def parameters(design):
     return [{"name": p.name, "expression": p.expression, "unit": p.unit, "comment": p.comment}
             for p in design.userParameters]
@@ -959,20 +978,24 @@ def export_bodies(bodies, path):
 
 
 def export_step(design, index, components, folder):
-    """The bodies of these components as they are just after timeline step `index`, one STEP
-    file per component: [{component, path, matrix}] with the component's world placement
-    (row-major 4x4, millimetres)."""
+    """The bodies of these components as they are just after timeline step `index` (None: as
+    the design is now), one STEP file per component: [{component, path, matrix}] with the
+    component's world placement (row-major 4x4, millimetres)."""
     import os
-    tl = design.timeline
-    marker = tl.markerPosition
+    tl = marker = None
+    if index is not None:
+        tl = design.timeline
+        marker = tl.markerPosition
     out = []
     try:
-        tl.item(index).rollTo(False)
+        if tl is not None:
+            tl.item(index).rollTo(False)
         for name in components:
             comp = design.rootComponent if name == design.rootComponent.name else design.allComponents.itemByName(name)
             if comp is None:
                 continue
-            path = os.path.join(folder, "fusion-step%d-%s.step" % (index, "".join(ch if ch.isalnum() else "_" for ch in name)))
+            path = os.path.join(folder, "fusion-%s-%s.step" % ("now" if index is None else "step%d" % index,
+                                                               "".join(ch if ch.isalnum() else "_" for ch in name)))
             em = design.exportManager
             # STEP export leaves hidden bodies out: show them for the export only.
             hidden = [b for b in comp.bRepBodies if not b.isLightBulbOn]
@@ -1006,7 +1029,9 @@ def export_step(design, index, components, folder):
                 export_bodies(unseen, extra)
                 out.append({"component": name, "path": extra, "matrix": m})
     finally:
-        if marker >= tl.count:
+        if tl is None:
+            pass
+        elif marker >= tl.count:
             tl.moveToEnd()
         else:
             tl.markerPosition = marker

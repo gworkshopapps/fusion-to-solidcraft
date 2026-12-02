@@ -1,5 +1,6 @@
-"""Export to SolidCraft: a button in Fusion (Utilities > Export to SolidCraft) that turns the
-open design into a .solidcraft design with its history, and opens it in SolidCraft."""
+"""Export to SolidCraft: two buttons in Fusion (Utilities > Add-Ins). Export to SolidCraft turns
+the open design into a SolidCraft design with its history; Export Project to SolidCraft does the
+same for every design of a project."""
 
 import adsk.core
 import adsk.fusion
@@ -16,33 +17,50 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 CMD_ID = "ExportToSolidCraftCmd"
+CMD_ALL_ID = "ExportProjectToSolidCraftCmd"
+EVENT_ID = "ExportToSolidCraftJob"
 PALETTE_ID = "ExportToSolidCraftStatus"
+ALL_PROJECTS = "All projects"
 SETTINGS = os.path.join(os.path.expanduser("~"), ".fusion2solidcraft.json")
 _handlers = []
+_jobs = []
+_status = [None]
+_event = [None]
+
+
+class Cancelled(Exception):
+    pass
 
 
 def settings():
     try:
-        with open(SETTINGS) as f:
+        with open(SETTINGS, encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return {}
 
 
 def save_settings(s):
-    with open(SETTINGS, "w") as f:
+    with open(SETTINGS, "w", encoding="utf-8") as f:
         json.dump(s, f, indent=1)
 
 
 def find_cli(ui):
     """solidcraft-cli: remembered, next to an installed SolidCraft, or picked once."""
     s = settings()
+    exe = "solidcraft-cli.exe" if os.name == "nt" else "solidcraft-cli"
     candidates = [s.get("cli"),
                   shutil.which("solidcraft-cli"),
                   "/Applications/SolidCraft.app/Contents/MacOS/solidcraft-cli",
+                  os.path.expanduser("~/Applications/SolidCraft.app/Contents/MacOS/solidcraft-cli"),
                   "/opt/homebrew/bin/solidcraft-cli",
                   "/usr/local/bin/solidcraft-cli",
+                  os.path.expanduser("~/.local/bin/solidcraft-cli"),
                   os.path.expanduser("~/.cargo/bin/solidcraft-cli")]
+    local = os.environ.get("LOCALAPPDATA")
+    for root in (os.environ.get("ProgramFiles"), local and os.path.join(local, "Programs"), local):
+        if root:
+            candidates.append(os.path.join(root, "SolidCraft", exe))
     for c in candidates:
         if c and os.path.isfile(c):
             return c
@@ -56,10 +74,14 @@ def find_cli(ui):
 
 
 def find_app(cli):
-    for c in (os.path.join(os.path.dirname(cli), "solidcraft"), "/Applications/SolidCraft.app"):
-        if os.path.exists(c):
-            return c
-    return None
+    """The SolidCraft application that goes with this solidcraft-cli."""
+    d = os.path.dirname(os.path.realpath(cli))
+    if ".app/Contents/MacOS" in d:
+        return d[:d.index(".app/") + 4]
+    for c in ("SolidCraft.exe", "solidcraft.exe", "solidcraft"):
+        if os.path.isfile(os.path.join(d, c)):
+            return os.path.join(d, c)
+    return "/Applications/SolidCraft.app" if os.path.isdir("/Applications/SolidCraft.app") else None
 
 
 def open_in_solidcraft(cli, out):
@@ -71,13 +93,29 @@ def open_in_solidcraft(cli, out):
             subprocess.Popen([appl, out], start_new_session=True)
         else:
             subprocess.Popen(["open", out])
+    elif appl:
+        subprocess.Popen([appl, out])
+    elif os.name == "nt":
+        os.startfile(out)
     else:
-        subprocess.Popen([appl, out] if appl else ["cmd", "/c", "start", "", out])
+        subprocess.Popen(["xdg-open", out])
+
+
+def show_file(path):
+    """A text file in the system's editor."""
+    if platform.system() == "Darwin":
+        subprocess.Popen(["open", "-t", path])
+    elif os.name == "nt":
+        subprocess.Popen(["notepad", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
 
 
 def reveal(path):
     if platform.system() == "Darwin":
         subprocess.Popen(["open", path] if os.path.isdir(path) else ["open", "-R", path])
+    elif os.name != "nt":
+        subprocess.Popen(["xdg-open", path if os.path.isdir(path) else os.path.dirname(path)])
     elif os.path.isdir(path):
         subprocess.Popen(["explorer", path])
     else:
@@ -95,11 +133,10 @@ class StatusHandler(adsk.core.HTMLEventHandler):
                 st.ready = True
             elif a.action == "open" and st.out:
                 open_in_solidcraft(st.cli, st.out)
-            elif a.action == "report" and st.out:
-                reveal_file = os.path.splitext(st.out)[0] + ".report.txt"
-                subprocess.Popen(["open", "-t", reveal_file] if platform.system() == "Darwin" else ["notepad", reveal_file])
-            elif a.action == "folder" and st.out:
-                reveal(st.out)
+            elif a.action == "report" and st.report:
+                show_file(st.report)
+            elif a.action == "folder" and st.folder:
+                reveal(st.out or st.folder)
             a.returnData = "OK"
         except Exception:
             a.returnData = traceback.format_exc()
@@ -110,20 +147,21 @@ class Status:
     end buttons to open the result. It stays open after the export."""
 
     def __init__(self, ui, cli):
-        self.ui, self.cli, self.out, self.ready = ui, cli, None, False
+        self.ui, self.cli, self.ready = ui, cli, False
+        self.out = self.report = self.folder = None
         self.seen, self.fusion, self.failed = set(), 0, 0
         _status[0] = self
         pal = ui.palettes.itemById(PALETTE_ID)
         if pal:
             self.ready = True
         else:
-            pal = ui.palettes.add(PALETTE_ID, "Export to SolidCraft", os.path.join(HERE, "status.html"),
+            # Forward slashes: Fusion on Windows refuses the page's path with backslashes.
+            pal = ui.palettes.add(PALETTE_ID, "Export to SolidCraft", os.path.join(HERE, "status.html").replace("\\", "/"),
                                   True, True, True, 380, 520)
             pal.dockingState = adsk.core.PaletteDockingStates.PaletteDockStateFloating
             h = StatusHandler()
             pal.incomingFromHTML.add(h)
             _handlers.append(h)
-        _status[0] = self
         self.palette = pal
         pal.isVisible = True
         import time
@@ -151,66 +189,77 @@ class Status:
                   kept=max(len(self.seen) - self.fusion, 0))
 
 
-_status = [None]
-
-
 class Exporter:
-    """Fusion's own result of a step, for steps SolidCraft can't rebuild the same."""
+    """Fusion's own result of a step, for steps SolidCraft can't rebuild the same. `final`: the
+    design as it is now, whatever the step (a design brought over without its history)."""
 
-    def __init__(self, design, folder):
-        self.design, self.folder = design, folder
+    def __init__(self, design, folder, final=False):
+        self.design, self.folder, self.final = design, folder, final
 
     def export(self, index, components):
         import extract
-        return extract.export_step(self.design, index, components, self.folder)
+        return extract.export_step(self.design, None if self.final else index, components, self.folder)
 
 
-def convert(app, ui, doc, out, cli, progress, done, status):
+def open_document(app, data_file):
+    """(document, whether it was open already) for a design in Fusion's data panel."""
+    for d in app.documents:
+        try:
+            if d.dataFile and d.dataFile.id == data_file.id:
+                return d, True
+        except Exception:
+            pass
+    return app.documents.open(data_file, True), False
+
+
+def convert(app, doc, out, cli, modern, progress, done, status, history=True, title=None):
     """Convert one document (its linked designs first) to `out`; returns the report lines."""
     import extract
     import build
     if app.activeDocument != doc:
         doc.activate()
     design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
-    folder = os.path.dirname(out)
-    # Linked designs become .solidcraft files next to this one, linked the same way.
+    folder, ext = os.path.dirname(out), os.path.splitext(out)[1]
+    # Linked designs become SolidCraft designs next to this one, linked the same way.
     for occ in design.rootComponent.allOccurrences:
         if occ.isReferencedComponent and occ.documentReference:
             name = occ.documentReference.dataFile.name
-            target = os.path.join(folder, name + ".solidcraft")
+            target = os.path.join(folder, build.file_name(name) + ext)
             if name in done or os.path.exists(target):
                 continue
             done.add(name)
-            sub = app.documents.open(occ.documentReference.dataFile, True)
+            sub, was_open = open_document(app, occ.documentReference.dataFile)
             try:
-                convert(app, ui, sub, target, cli, progress, done, status)
+                convert_any(app, sub, target, cli, modern, progress, done, status)
             finally:
                 doc.activate()
-    tl = design.timeline
+                if not was_open:
+                    sub.close(False)
+    title = title or doc.name
+    count = max(design.timeline.count, 1) if history else 1
     status.seen, status.fusion, status.failed = set(), 0, 0
-    status.show(title=doc.name, phase="Reading the timeline…", value=0, max=1, kept="–", fusion=0, failed=0)
-    data = {"document": doc.name, "units": design.unitsManager.defaultLengthUnits,
-            "parameters": extract.parameters(design), "occurrences": extract.components(design),
-            "count": tl.count, "steps": []}
-    sketches = {}
-    progress.maximumValue = max(tl.count, 1)
-    for i in range(tl.count):
-        progress.message = "%s: reading step %d of %d" % (doc.name, i + 1, tl.count)
+    status.show(title=title, phase="Reading the timeline…" if history else "Reading the bodies…",
+                value=0, max=1, kept="–", fusion=0, failed=0)
+    progress.maximumValue = count
+
+    def on_step(i, name):
+        progress.message = "%s: reading step %d of %d" % (title, i + 1, count)
         progress.progressValue = i
-        status.show(phase="Reading step %d of %d: %s" % (i + 1, tl.count, tl.item(i).name), value=i, max=2 * tl.count)
+        status.show(phase="Reading step %d of %d: %s" % (i + 1, count, name), value=i, max=2 * count)
         if progress.wasCancelled:
-            raise RuntimeError("cancelled")
-        got = extract.extract(design, i, i + 1, sketches)["steps"]
-        for st in got:
-            if st.get("error"):
-                status.line("note", "%s: couldn't read it (%s)" % (st["name"], st["error"]))
-        data["steps"] += got
-    data["looks"] = extract.looks(design)
-    with open(os.path.splitext(out)[0] + ".fusion.json", "w") as f:
+            raise Cancelled()
+
+    data = extract.read_design(design, doc.name, on_step=on_step, history=history)
+    for st in data["steps"]:
+        if st.get("error"):
+            status.line("note", "%s: couldn't read it (%s)" % (st["name"], st["error"]))
+    # What Fusion says and its own results of single steps are only needed while building.
+    work = os.path.splitext(out)[0] + ".fusion"
+    os.makedirs(work, exist_ok=True)
+    with open(os.path.join(work, "design.json"), "w", encoding="utf-8") as f:
         json.dump(data, f)
-    progress.message = "%s: building in SolidCraft…" % doc.name
+    progress.message = "%s: building in SolidCraft…" % title
     status.show(phase="Building in SolidCraft…")
-    count = max(tl.count, 1)
 
     def tick(i, n, name):
         if name:
@@ -218,66 +267,222 @@ def convert(app, ui, doc, out, cli, progress, done, status):
         if i % 10 == 0:
             progress.maximumValue = max(n, 1)
             progress.progressValue = i
-            progress.message = "%s: building in SolidCraft (%d of %d)" % (doc.name, i, n)
+            progress.message = "%s: building in SolidCraft (%d of %d)" % (title, i, n)
             status.show(phase="Building in SolidCraft: %s" % (name or "finishing"), value=count + count * i / max(n, 1),
                         max=2 * count, kept=max(len(status.seen) - status.fusion, 0))
             if progress.wasCancelled:
-                raise RuntimeError("cancelled")
-    report = build.build(data, out, cli, exporter=Exporter(design, folder), tick=tick, event=status.line)
+                raise Cancelled()
+
+    report = build.build(data, out, cli, exporter=Exporter(design, work, final=not history), tick=tick, event=status.line)
     status.show(value=1, max=1, kept=max(len(status.seen) - status.fusion, 0))
+    if modern and not settings().get("keep_working_files"):
+        shutil.rmtree(work, ignore_errors=True)
     return report
+
+
+def convert_any(app, doc, out, cli, modern, progress, done, status, title=None):
+    """(report, how): with its history where the design has one and it converts, else its
+    geometry only."""
+    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
+    if design is None:
+        raise RuntimeError("not a design")
+    why = "it has no timeline (direct modelling)"
+    if design.designType == adsk.fusion.DesignTypes.ParametricDesignType:
+        try:
+            return convert(app, doc, out, cli, modern, progress, done, status, title=title), "with history"
+        except Cancelled:
+            raise
+        except Exception:
+            why = "its history could not be converted (%s)" % traceback.format_exc().strip().splitlines()[-1]
+    status.line("note", "Geometry only: " + why)
+    report = convert(app, doc, out, cli, modern, progress, done, status, history=False, title=title)
+    note = "NOTE geometry only: " + why
+    with open(os.path.splitext(out)[0] + ".report.txt", "a", encoding="utf-8") as f:
+        f.write(note + "\n")
+    return report + [note], "geometry only"
+
+
+def start_one(app, out=None):
+    """Export the open design: ask where to (unless `out` says), then run outside the command."""
+    ui = app.userInterface
+    doc = app.activeDocument
+    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType")) if doc else None
+    if design is None:
+        ui.messageBox("Open a design first.")
+        return
+    cli = find_cli(ui)
+    if not cli:
+        return
+    import build
+    version, modern = build.probe(cli)
+    ext = ".sc" if modern else ".solidcraft"
+    if out is None:
+        dlg = ui.createFileDialog()
+        dlg.title = "Export to SolidCraft"
+        dlg.filter = "SolidCraft design (*%s)" % ext
+        dlg.initialFilename = build.file_name(doc.name) + ext
+        s = settings()
+        if s.get("folder") and os.path.isdir(s["folder"]):
+            dlg.initialDirectory = s["folder"]
+        if dlg.showSave() != adsk.core.DialogResults.DialogOK:
+            return
+        out = dlg.filename
+        if not out.endswith((".sc", ".solidcraft")):
+            out += ext
+        s["folder"] = os.path.dirname(out)
+        save_settings(s)
+    _jobs.append({"kind": "one", "out": out, "cli": cli, "modern": modern})
+    app.fireCustomEvent(EVENT_ID, "")
+
+
+def run_one(app, job):
+    ui = app.userInterface
+    doc = app.activeDocument
+    status = Status(ui, job["cli"])
+    progress = ui.createProgressDialog()
+    progress.isCancelButtonShown = True
+    progress.show("Export to SolidCraft", "Starting…", 0, 1, 0)
+    try:
+        report, how = convert_any(app, doc, job["out"], job["cli"], job["modern"], progress, set(), status)
+    finally:
+        progress.hide()
+    out = job["out"]
+    status.out, status.folder, status.report = out, os.path.dirname(out), os.path.splitext(out)[0] + ".report.txt"
+    status.show(title=doc.name, phase="Done (%s). Saved to %s" % (how, out),
+                summary="\n".join(report[2:4]), done=True, buttons=["open", "report", "folder"])
+
+
+def designs(project):
+    """Every design of a project in Fusion's data panel: [(folder names, DataFile)]."""
+    found = []
+
+    def walk(folder, path):
+        for i in range(folder.dataFiles.count):
+            f = folder.dataFiles.item(i)
+            if f.fileExtension == "f3d":
+                found.append((path, f))
+        for i in range(folder.dataFolders.count):
+            sub = folder.dataFolders.item(i)
+            walk(sub, path + (sub.name,))
+
+    walk(project.rootFolder, ())
+    return found
+
+
+def archive(doc, base):
+    """Fusion's own archive and a STEP of the whole design beside the SolidCraft one; the
+    names of what could not be written."""
+    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
+    em = design.exportManager
+    missed = []
+    for ext, options in ((".f3d", em.createFusionArchiveExportOptions), (".step", em.createSTEPExportOptions)):
+        try:
+            if not em.execute(options(base + ext, design.rootComponent)):
+                missed.append(ext)
+        except Exception:
+            missed.append(ext)
+    return missed
+
+
+def run_all(app, job):
+    """Every design of a project (or of all projects), each opened, exported and closed again
+    without saving, into folders that mirror Fusion's. One line per design goes to
+    export-summary.txt, written as it goes."""
+    import build
+    ui = app.userInterface
+    cli, root = job["cli"], job["folder"]
+    ext = ".sc" if job["modern"] else ".solidcraft"
+    status = Status(ui, cli)
+    status.folder = root
+    status.report = summary = os.path.join(root, "export-summary.txt")
+    progress = ui.createProgressDialog()
+    progress.isCancelButtonShown = True
+    progress.show("Export Project to SolidCraft", "Listing designs…", 0, 1, 0)
+    lines, counts = [], {"with history": 0, "geometry only": 0, "skipped": 0, "failed": 0}
+
+    def write():
+        head = "%d with history, %d geometry only, %d skipped, %d failed" % (
+            counts["with history"], counts["geometry only"], counts["skipped"], counts["failed"])
+        with open(summary, "w", encoding="utf-8") as f:
+            f.write("\n".join([head, ""] + lines) + "\n")
+        return head
+
+    try:
+        todo = []
+        for i in range(app.data.dataProjects.count):
+            p = app.data.dataProjects.item(i)
+            if job["project"] in (None, p.name):
+                status.show(title="Export Project to SolidCraft", phase="Listing %s…" % p.name)
+                todo += [(p.name, path, f) for path, f in designs(p)]
+        todo = todo[:job.get("limit")]  # a trial run of the first few
+        for n, (project, path, f) in enumerate(todo):
+            if progress.wasCancelled:
+                break
+            label = "/".join((project,) + path + (f.name,))
+            folder = os.path.join(root, *[build.file_name(x) for x in (project,) + path])
+            out = os.path.join(folder, build.file_name(f.name) + ext)
+            if job["skip"] and os.path.exists(out):
+                counts["skipped"] += 1
+                lines.append("skipped (already exported): " + label)
+                continue
+            title = "%d of %d: %s" % (n + 1, len(todo), f.name)
+            status.show(title=title, phase="Opening…", lines=[["note", title]])
+            doc = was_open = None
+            try:
+                os.makedirs(folder, exist_ok=True)
+                doc, was_open = open_document(app, f)
+                report, how = convert_any(app, doc, out, cli, job["modern"], progress, set(), status, title=title)
+                missed = archive(doc, os.path.splitext(out)[0]) if job["archive"] else []
+                counts[how] += 1
+                lines.append("%s: %s | %s | %s%s" % (how, label, report[2], report[3],
+                                                    " | not written: " + ", ".join(missed) if missed else ""))
+            except Cancelled:
+                break
+            except Exception:
+                counts["failed"] += 1
+                lines.append("FAILED: %s | %s" % (label, traceback.format_exc().strip().splitlines()[-1]))
+                status.line("failed", "%s: %s" % (f.name, traceback.format_exc().strip().splitlines()[-1]))
+            finally:
+                if doc is not None and not was_open:
+                    try:
+                        doc.close(False)  # never saved: the timeline was only read
+                    except Exception:
+                        pass
+                write()
+    finally:
+        progress.hide()
+    status.out = None
+    status.show(title="Export Project to SolidCraft", phase="Done. Saved to " + root, summary=write(),
+                value=1, max=1, done=True, buttons=["report", "folder"])
+
+
+class JobHandler(adsk.core.CustomEventHandler):
+    """The export itself, outside any command: it opens and closes documents and rolls the
+    timeline, which a command's own transaction does not allow."""
+
+    def notify(self, args):
+        app = adsk.core.Application.get()
+        ui = app.userInterface
+        while _jobs:
+            job = _jobs.pop(0)
+            try:
+                (run_one if job["kind"] == "one" else run_all)(app, job)
+            except Cancelled:
+                if _status[0]:
+                    _status[0].show(phase="Cancelled.")
+            except Exception:
+                if _status[0]:
+                    _status[0].show(phase="Failed.", lines=[["failed", traceback.format_exc().strip().splitlines()[-1]]])
+                ui.messageBox("Export to SolidCraft failed:\n" + traceback.format_exc())
 
 
 class ExecuteHandler(adsk.core.CommandEventHandler):
     def notify(self, args):
         app = adsk.core.Application.get()
-        ui = app.userInterface
         try:
-            doc = app.activeDocument
-            design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType")) if doc else None
-            if design is None:
-                ui.messageBox("Open a design first.")
-                return
-            if design.designType != adsk.fusion.DesignTypes.ParametricDesignType:
-                ui.messageBox("This design has no timeline (direct modeling): there is no history to carry over.")
-                return
-            cli = find_cli(ui)
-            if not cli:
-                return
-            dlg = ui.createFileDialog()
-            dlg.title = "Export to SolidCraft"
-            dlg.filter = "SolidCraft design (*.solidcraft)"
-            dlg.initialFilename = doc.name + ".solidcraft"
-            s = settings()
-            if s.get("folder") and os.path.isdir(s["folder"]):
-                dlg.initialDirectory = s["folder"]
-            if dlg.showSave() != adsk.core.DialogResults.DialogOK:
-                return
-            out = dlg.filename
-            if not out.endswith(".solidcraft"):
-                out += ".solidcraft"
-            s["folder"] = os.path.dirname(out)
-            save_settings(s)
-            status = Status(ui, cli)
-            progress = ui.createProgressDialog()
-            progress.isCancelButtonShown = True
-            progress.show("Export to SolidCraft", "Starting…", 0, 1, 0)
-            try:
-                report = convert(app, ui, doc, out, cli, progress, set(), status)
-            finally:
-                progress.hide()
-            status.out = out
-            status.show(title=doc.name, phase="Done. Saved to " + out,
-                        summary="\n".join(report[2:4]), done=True)
+            start_one(app, os.environ.pop("F2S_OUT", None))
         except Exception:
-            st = _status[0]
-            if "cancelled" in traceback.format_exc():
-                if st:
-                    st.show(phase="Cancelled.")
-                return
-            if st:
-                st.show(phase="Failed.", lines=[["failed", traceback.format_exc().strip().splitlines()[-1]]])
-            ui.messageBox("Export to SolidCraft failed:\n" + traceback.format_exc())
+            app.userInterface.messageBox("Export to SolidCraft failed:\n" + traceback.format_exc())
 
 
 class CreatedHandler(adsk.core.CommandCreatedEventHandler):
@@ -287,31 +492,98 @@ class CreatedHandler(adsk.core.CommandCreatedEventHandler):
         _handlers.append(h)
 
 
+class AllExecuteHandler(adsk.core.CommandEventHandler):
+    def notify(self, args):
+        app = adsk.core.Application.get()
+        ui = app.userInterface
+        try:
+            inputs = adsk.core.CommandEventArgs.cast(args).command.commandInputs
+            project = inputs.itemById("project").selectedItem.name
+            cli = find_cli(ui)
+            if not cli:
+                return
+            dlg = ui.createFolderDialog()
+            dlg.title = "Folder for the SolidCraft designs"
+            s = settings()
+            if s.get("all_folder") and os.path.isdir(s["all_folder"]):
+                dlg.initialDirectory = s["all_folder"]
+            if dlg.showDialog() != adsk.core.DialogResults.DialogOK:
+                return
+            s["all_folder"] = dlg.folder
+            save_settings(s)
+            import build
+            _jobs.append({"kind": "all", "folder": dlg.folder, "cli": cli, "modern": build.probe(cli)[1],
+                          "project": None if project == ALL_PROJECTS else project,
+                          "skip": inputs.itemById("skip").value, "archive": inputs.itemById("archive").value})
+            app.fireCustomEvent(EVENT_ID, "")
+        except Exception:
+            ui.messageBox("Export Project to SolidCraft failed:\n" + traceback.format_exc())
+
+
+class AllCreatedHandler(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args):
+        app = adsk.core.Application.get()
+        try:
+            cmd = adsk.core.CommandCreatedEventArgs.cast(args).command
+            cmd.okButtonText = "Export"
+            inputs = cmd.commandInputs
+            dd = inputs.addDropDownCommandInput("project", "Project", adsk.core.DropDownStyles.TextListDropDownStyle)
+            active = app.data.activeProject
+            names = [app.data.dataProjects.item(i).name for i in range(app.data.dataProjects.count)]
+            for name in names:
+                dd.listItems.add(name, bool(active and name == active.name))
+            dd.listItems.add(ALL_PROJECTS, not (active and active.name in names))
+            inputs.addBoolValueInput("skip", "Skip designs already exported", True, "", True)
+            inputs.addBoolValueInput("archive", "Also save .f3d and .step copies", True, "", False)
+            inputs.addTextBoxCommandInput("about", "", "Each design is opened, exported with its history and closed again "
+                                          "without saving. Fusion is busy until it finishes.", 3, True)
+            h = AllExecuteHandler()
+            cmd.execute.add(h)
+            _handlers.append(h)
+        except Exception:
+            app.userInterface.messageBox("Export Project to SolidCraft could not start:\n" + traceback.format_exc())
+
+
+BUTTONS = ((CMD_ID, "Export to SolidCraft", "Export this design to SolidCraft with its timeline as editable history.", CreatedHandler),
+           (CMD_ALL_ID, "Export Project to SolidCraft", "Export every design of a project to SolidCraft, each with its history.",
+            AllCreatedHandler))
+
+
 def run(context):
     app = adsk.core.Application.get()
     ui = app.userInterface
     try:
-        cmd = ui.commandDefinitions.itemById(CMD_ID) or ui.commandDefinitions.addButtonDefinition(
-            CMD_ID, "Export to SolidCraft", "Export this design to SolidCraft with its timeline as editable history.")
-        h = CreatedHandler()
-        cmd.commandCreated.add(h)
+        for m in ("build", "extract", "translate"):  # an updated add-in, without restarting Fusion
+            sys.modules.pop(m, None)
+        app.unregisterCustomEvent(EVENT_ID)
+        _event[0] = app.registerCustomEvent(EVENT_ID)
+        h = JobHandler()
+        _event[0].add(h)
         _handlers.append(h)
         panel = ui.allToolbarPanels.itemById("SolidScriptsAddinsPanel")
-        if panel and not panel.controls.itemById(CMD_ID):
-            panel.controls.addCommand(cmd).isPromoted = True
+        for cmd_id, label, tip, handler in BUTTONS:
+            cmd = ui.commandDefinitions.itemById(cmd_id) or ui.commandDefinitions.addButtonDefinition(cmd_id, label, tip)
+            h = handler()
+            cmd.commandCreated.add(h)
+            _handlers.append(h)
+            if panel and not panel.controls.itemById(cmd_id):
+                panel.controls.addCommand(cmd).isPromoted = cmd_id == CMD_ID
     except Exception:
         ui.messageBox("Export to SolidCraft could not start:\n" + traceback.format_exc())
 
 
 def stop(context):
-    ui = adsk.core.Application.get().userInterface
+    app = adsk.core.Application.get()
+    ui = app.userInterface
+    app.unregisterCustomEvent(EVENT_ID)
     pal = ui.palettes.itemById(PALETTE_ID)
     if pal:
         pal.deleteMe()
     panel = ui.allToolbarPanels.itemById("SolidScriptsAddinsPanel")
-    c = panel.controls.itemById(CMD_ID) if panel else None
-    if c:
-        c.deleteMe()
-    d = ui.commandDefinitions.itemById(CMD_ID)
-    if d:
-        d.deleteMe()
+    for cmd_id in (CMD_ID, CMD_ALL_ID):
+        c = panel.controls.itemById(cmd_id) if panel else None
+        if c:
+            c.deleteMe()
+        d = ui.commandDefinitions.itemById(cmd_id)
+        if d:
+            d.deleteMe()

@@ -18,18 +18,26 @@ import translate
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CLI = os.environ.get("SOLIDCRAFT_CLI") or shutil.which("solidcraft-cli") or "solidcraft-cli"
+HOLDER = "From Fusion (no history)"
+REGIONS_FIRST = os.environ.get("F2S_REGIONS", "first") == "first"
 
 
 class Session:
     def __init__(self, cli, folder):
         self.p = subprocess.Popen([cli, "mcp", "--headless", "--allow-path", folder], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.n = 0
+        self.holder = None  # the component Fusion's results come into (see insert_step)
         # body -> (volume, centre) SolidCraft measures more than Fusion for Fusion's own result
         # of it: SolidCraft's volume of some freeform faces is off. Later steps compare changes.
         self.offsets = {}
-        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fusion2solidcraft", "version": "1"}})
+        info = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fusion2solidcraft", "version": "1"}})
+        self.version = info.get("result", {}).get("serverInfo", {}).get("version", "")
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        # SolidCraft's tools were renamed along the way: `execute` became `call_command`, and
+        # `save` and `undo` became the commands file.save and edit.undo.
+        self.tools = {t["name"] for t in self.rpc("tools/list", {}).get("result", {}).get("tools", [])}
 
     def send(self, m):
         self.p.stdin.write(json.dumps(m) + "\n")
@@ -53,10 +61,55 @@ class Session:
             body = json.loads(text)
         except ValueError:
             body = text
+        while isinstance(body, str) and body.startswith("still running:") and "pending" in self.tools:
+            # A long step is not cancelled when its call returns early: wait for its result.
+            res = self.rpc("tools/call", {"name": "pending", "arguments": {}}).get("result", {})
+            text = "".join(c.get("text", "") for c in res.get("content", []))
+            try:
+                body = json.loads(text)
+            except ValueError:
+                body = text
+            if isinstance(body, dict) and body.get("done") is False:
+                body = "still running:"
         return not res.get("isError"), body
 
     def execute(self, command, params):
-        return self.tool("execute", {"command": command, "params": params})
+        if "execute" in self.tools:
+            return self.tool("execute", {"command": command, "params": params})
+        return self.tool("call_command", {"id": command, "params": params})
+
+    def undo(self):
+        if "undo" in self.tools:
+            return self.tool("undo", {})[0]
+        return self.execute("edit.undo", {})[0]
+
+    def save(self, path):
+        if "save" in self.tools:
+            return self.tool("save", {"path": path})
+        return self.execute("file.save", {"path": path, "overwrite": True})
+
+    @property
+    def modern(self):
+        """SolidCraft since the tools were renamed: designs are .sc, imports come in as components."""
+        return "call_command" in self.tools
+
+    def insert_step(self, path, name, matrix):
+        """Fusion's result of a step, as bodies named as in the file."""
+        params = {"path": path, "name": name, "matrix": matrix, "names": "solid"}
+        if not self.modern:
+            return self.execute("file.insert_step", params)
+        # An import is a component of its own now, placed in the active one: keep them all in
+        # one component so the browser shows one entry, not one per step. `link: false` keeps
+        # the geometry in the design, so the STEP file isn't needed afterwards.
+        if self.holder is None:
+            ok, r = self.execute("component.create", {"name": HOLDER, "parent": 0, "activate": False})
+            self.holder = r.get("component", r.get("id")) if ok and isinstance(r, dict) else False
+        active = self.holder not in (None, False) and self.execute("component.activate", {"component": self.holder})[0]
+        try:
+            return self.execute("file.insert_step", dict(params, link=False))
+        finally:
+            if active:
+                self.execute("component.activate", {"component": 0})
 
     def bodies(self):
         ok, m = self.tool("measure", {})
@@ -66,7 +119,33 @@ class Session:
 
     def close(self):
         self.p.stdin.close()
+        self.p.stdout.close()
         self.p.wait(timeout=30)
+
+
+def file_name(name):
+    """A design's name as a file name."""
+    return "".join("_" if ch in '/\\:*?"<>|' or ord(ch) < 32 else ch for ch in name).strip(" .") or "design"
+
+
+def probe(cli):
+    """(version, modern) of this solidcraft-cli; modern ones save designs as .sc."""
+    s = Session(cli, os.path.expanduser("~"))
+    try:
+        return s.version, s.modern
+    finally:
+        s.close()
+
+
+def renamed(v, names):
+    """`v` with every sketch point id that SolidCraft merged into another point replaced by it."""
+    if isinstance(v, str):
+        return names.get(v, v)
+    if isinstance(v, list):
+        return [renamed(x, names) for x in v]
+    if isinstance(v, dict):
+        return {k: renamed(x, names) for k, x in v.items()}
+    return v
 
 
 def dist(a, b):
@@ -167,6 +246,25 @@ def matched_profiles(s, params, match, log, step):
     return dict(params, profiles=picks, exact_regions=True)
 
 
+def by_region(s, params):
+    """A solid.extrude of several regions, one region at a time: SolidCraft's kernel refuses some
+    merged regions that it builds one by one. (ok, reply), the reply naming every body made;
+    nothing is left behind when a region fails."""
+    made, last = [], None
+    for i, prof in enumerate(params["profiles"]):
+        q = dict(params, profiles=[prof])
+        if i and q.get("name"):
+            q["name"] = "%s (%d)" % (q["name"], i + 1)
+        ok, r = s.execute("solid.extrude", q)
+        if not ok or not isinstance(r, dict):
+            for _ in range(i):
+                s.undo()
+            return False, r
+        made += r.get("created_bodies", [])
+        last = r
+    return True, dict(last, created_bodies=made)
+
+
 def totals(s):
     """All bodies' volume and its moment about the origin."""
     v, m = 0.0, [0.0, 0.0, 0.0]
@@ -261,7 +359,7 @@ def replace_with_fusion(s, exporter, step, wrong, extra, log):
     wants = {f["component"]: {k.split("/", 1)[1]: k for k in wrong if k.split("/", 1)[0] == f["component"]} for f in files}
     for f in files:
         want = wants[f["component"]]
-        ok, r = s.execute("file.insert_step", {"path": f["path"], "name": "%s from Fusion" % step["name"], "matrix": f["matrix"], "names": "solid"})
+        ok, r = s.insert_step(f["path"], "%s from Fusion" % step["name"], f["matrix"])
         if not ok:
             log.append("step %d: importing Fusion's result failed: %s" % (step["index"], str(r)[:200]))
             done = False
@@ -362,7 +460,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
     for c in commands:  # a linked design is converted on its own first, next to this one
         p = c["params"].get("path")
         if c["command"] == "component.insert_design" and isinstance(p, dict):
-            c["params"]["path"] = os.path.join(folder, p["linked"] + ".solidcraft")
+            c["params"]["path"] = os.path.join(folder, file_name(p["linked"]) + os.path.splitext(out)[1])
             c["params"]["translate"] = [float(v.split()[0]) for v in c["params"]["translate"]]
             if not os.path.exists(c["params"]["path"]):
                 notes.append((c["step"], "linked design %s not converted yet: convert it first" % p["linked"]))
@@ -375,6 +473,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
     occ_ids = {}  # component name -> occurrence id of an inserted design
     sketch_ids = {}  # sketch name -> SolidCraft feature id
     final_names = {}  # "component/body" -> the plain name it got at the end
+    merged = {}  # sketch point id -> the existing point SolidCraft merged it into (this sketch)
     last_step = None
     try:
         for i, c in enumerate(commands):
@@ -411,15 +510,30 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                                               for p in path] for path in params["paths"]])
             if c["command"] == "solid.split_body" and params.get("sketch") in sketch_ids:
                 params = dict(params, sketch=sketch_ids[params["sketch"]])
+            if c["command"] == "sketch.create":
+                merged = {}
+            elif merged and c["command"].startswith("sketch."):
+                params = renamed(params, merged)
+                if c["command"] == "sketch.constraint.coincident" and params.get("a") == params.get("b"):
+                    continue  # Fusion's own constraint between the two points SolidCraft merged
             if c.get("match"):
                 params = matched_profiles(s, params, c["match"], log, step) or params
             before = totals(s) if c.get("tries") and c.get("delta") else None
-            ok, r = s.execute(c["command"], params)
+            regions = (c["command"] == "solid.extrude" and len(params.get("profiles") or []) > 1
+                       and params.get("operation") in ("new", "join", "cut"))
+            ok = False
+            if regions and params["operation"] == "new" and REGIONS_FIRST and s.modern:
+                # One body from several regions at once is built, but later cuts on it fail
+                # (SolidCraft 0.53): one region at a time, joined when they are named.
+                ok, r = by_region(s, params)
+                regions = False
+            if not ok:
+                ok, r = s.execute(c["command"], params)
             first = r
             if ok and before is not None and not delta_matches(before, totals(s), c["delta"]):
                 # Built, but not as Fusion has it: try the other ways (flipped, axis reversed).
                 for t in c["tries"]:
-                    if not t or not s.tool("undo", {})[0]:
+                    if not t or not s.undo():
                         break
                     ok2, r2 = s.execute(c["command"], t)
                     if ok2 and delta_matches(before, totals(s), c["delta"]):
@@ -427,7 +541,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                         r = r2
                         break
                     if ok2:
-                        s.tool("undo", {})
+                        s.undo()
                     ok3, r3 = s.execute(c["command"], params)
                     if not ok3:
                         ok, r = ok2, r2
@@ -442,8 +556,13 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                     ok, r = s.execute(c["command"], alt)
                     if ok:
                         log.append("step %s %s: done another way (%s)" % (step, c["command"], str(first)[:120]))
+            if not ok and regions:
+                ok2, r2 = by_region(s, params)
+                if ok2:
+                    ok, r = ok2, r2
+                    log.append("step %s solid.extrude: built one region at a time (%s)" % (step, " ".join(str(first).split())[:110]))
             if not ok:
-                msg = "step %s %s %s: %s" % (step, c["command"], json.dumps(c["params"])[:200], str(r)[:300])
+                msg = "step %s %s %s: %s" % (step, c["command"], json.dumps(c["params"])[:200], " ".join(str(r).split())[:300])
                 (dropped if c["optional"] else failed).append(msg)
                 continue
             if c.get("then_move") and isinstance(r, dict) and r.get("occurrence") is not None:
@@ -456,6 +575,9 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                     s.offsets[c["params"]["name"]] = s.offsets.pop(c["params"]["body"])
             if c["command"] == "component.insert_design" and isinstance(r, dict) and r.get("occurrence") is not None:
                 occ_ids[c["params"].get("name")] = r["occurrence"]
+            if c["command"] == "sketch.point" and isinstance(r, dict) and params.get("id") and r.get("point") not in (None, params["id"]):
+                # A point landing on an existing one isn't made: SolidCraft answers with that one.
+                merged[params["id"]] = r["point"]
             if c["command"] == "sketch.create" and isinstance(r, dict) and r.get("sketch") is not None:
                 sketch_ids[c["params"].get("name")] = r["sketch"]
             if isinstance(r, dict) and c.get("renames"):
@@ -466,12 +588,12 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
         final = {final_names.get(k, k): v for k, v in final.items()}
 
         mismatch = compare(s, final, None, log, skip=skip)
-        ok, r = s.tool("save", {"path": os.path.abspath(out)})
+        ok, r = s.save(os.path.abspath(out))
         if not ok:
             failed.append("save: %s" % r)
     finally:
         s.close()
-    report = ["%s -> %s" % (data["document"], out), "",
+    report = ["%s -> %s (SolidCraft %s)" % (data["document"], out, s.version or "?"), "",
               "%d commands, %d failed, %d optional dropped, %d steps brought in as Fusion's result" % (len(commands), len(failed), len(dropped), len(replaced)),
               "final bodies: %s" % ("all match Fusion" if not mismatch else "; ".join(mismatch)), ""]
     report += ["FUSION RESULT (no history) " + m for m in replaced]
@@ -479,7 +601,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
     report += ["NOTE step %s: %s" % n for n in notes]
     report += ["CHECK " + m for m in log]
     report += ["dropped: " + m for m in dropped]
-    with open(os.path.splitext(out)[0] + ".report.txt", "w") as f:
+    with open(os.path.splitext(out)[0] + ".report.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(report) + "\n")
     return report
 
@@ -491,7 +613,7 @@ if __name__ == "__main__":
         i = args.index("--cli")
         cli = args[i + 1]
         del args[i:i + 2]
-    data = json.load(open(args[0]))
+    data = json.load(open(args[0], encoding="utf-8"))
     exporter = None
     if "--fusion" in args:  # development: Fusion's results come through FusionMCPBridge
         args.remove("--fusion")
