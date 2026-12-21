@@ -32,10 +32,10 @@ More detail: [docs/how-it-works.md](docs/how-it-works.md).
 ## Install
 
 1. Install SolidCraft. The add-in needs `solidcraft-cli`, which comes with the app, and finds it
-   on its own. If it can't, it asks once. It is tested with SolidCraft 0.53 and 0.54, and still
+   on its own. If it can't, it asks once. It is tested with SolidCraft 0.53, 0.54 and 0.68, and still
    works with releases from before designs became `.sc` files (it then writes `.solidcraft`).
 2. Download `ExportToSolidCraft-<version>.zip` from the
-   [latest release](https://github.com/fitb-greg/fusion-to-solidcraft/releases/latest) and unzip it.
+   [latest release](https://github.com/gworkshopapps/fusion-to-solidcraft/releases/latest) and unzip it.
 3. In Fusion, press **Shift+S** and open the **Add-Ins** tab. Click **+** and pick the
    `ExportToSolidCraft` folder. Select it, click **Run**, and tick **Run on Startup** if you want
    it every time.
