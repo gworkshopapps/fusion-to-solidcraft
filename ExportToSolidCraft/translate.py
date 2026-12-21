@@ -26,6 +26,31 @@ def feet_inches(v, key=None):
     return v
 
 
+WORD = re.compile(r"(?<![\w.])[^\W\d]\w*")
+
+
+def expand(expression, model, seen=()):
+    """`expression` with every Fusion model parameter (d40) replaced by its own expression: only
+    user parameters become SolidCraft parameters."""
+    if not isinstance(expression, str):
+        return expression
+
+    def one(m):
+        n = m.group()
+        if n not in model or n in seen:
+            return n
+        e = expand(model[n], model, seen + (n,))
+        return e if n == expression.strip() else "(%s)" % e
+
+    return WORD.sub(one, expression)
+
+
+def thin(points, most=500):
+    """At most `most` of the points, evenly spread, the first and last kept."""
+    n = len(points)
+    return points if n <= most else [points[round(i * (n - 1) / (most - 1))] for i in range(most)]
+
+
 def is_zero(e):
     return not e or re.fullmatch(r"\s*[-+]?0*\.?0*\s*(mm|cm|m|in|ft|\"|')?\s*", e) is not None
 

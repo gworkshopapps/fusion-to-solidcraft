@@ -46,6 +46,63 @@ class Expressions(unittest.TestCase):
         self.assertFalse(translate.is_zero("2 mm"))
 
 
+    def test_model_parameters(self):
+        model = {"d40": "d41 / 2", "d41": "width - 2 mm", "d7": "d7 + 1", "d0": "0 mm"}
+        self.assertEqual(translate.expand("d40", model), "(width - 2 mm) / 2")
+        self.assertEqual(translate.expand("3 * d41", model), "3 * (width - 2 mm)")
+        self.assertEqual(translate.expand("d400 + width", model), "d400 + width")
+        self.assertEqual(translate.expand("d7", model), "d7 + 1")  # no endless loop
+        self.assertTrue(translate.is_zero(translate.expand("d0", model)))
+        self.assertIsNone(translate.expand(None, model))
+
+    def test_long_spline_keeps_its_ends(self):
+        pts = [[i, 0] for i in range(1234)]
+        t = translate.thin(pts)
+        self.assertEqual((len(t), t[0], t[-1]), (500, pts[0], pts[-1]))
+        self.assertLessEqual(max(b[0] - a[0] for a, b in zip(t, t[1:])), 3)
+        self.assertEqual(translate.thin(pts[:20]), pts[:20])
+
+
+class Names:
+    """Stands in for SolidCraft's session: refuses a name another body has."""
+
+    def __init__(self, bodies):
+        self.b, self.offsets = bodies, {}
+
+    def bodies(self):
+        return {k: dict(v) for k, v in self.b.items()}
+
+    def execute(self, command, p):
+        if p["name"] in self.b or p["body"] not in self.b:
+            return False, "another body is called `%s`" % p["name"]
+        self.b[p["name"]] = self.b.pop(p["body"])
+        return True, {}
+
+
+class Renames(unittest.TestCase):
+    A = {"volume_mm3": 10.0, "center_of_mass": [0, 0, 0]}
+    B = {"volume_mm3": 20.0, "center_of_mass": [9, 0, 0]}
+    AFTER = {"a": {"volume": 20.0, "center": [9, 0, 0]}, "b": {"volume": 10.0, "center": [0, 0, 0]}}
+
+    def test_swap(self):
+        s, log = Names({"a": self.A, "b": self.B}), []
+        build.name_new_bodies(s, ["a", "b"], ["a", "b"], self.AFTER, log)
+        self.assertEqual((s.b, log), ({"a": self.B, "b": self.A}, []))
+
+    def test_chain_and_failure(self):
+        s = Names({"a": 1, "b": 2, "z": 3})
+        self.assertEqual(build.rename_bodies(s, [("a", "b"), ("b", "c")]), [])
+        self.assertEqual(s.b, {"b": 1, "c": 2, "z": 3})
+        # b can't become z, so c can't become b: both keep their names
+        self.assertEqual([f[:2] for f in build.rename_bodies(s, [("b", "z"), ("c", "b")])], [("b", "z"), ("c", "b")])
+        self.assertEqual(s.b, {"b": 1, "c": 2, "z": 3})
+
+    def test_strays_that_swapped(self):
+        s, wrong, extra = Names({"a": self.A, "b": self.B}), ["a", "b"], []
+        build.rename_strays(s, self.AFTER, wrong, extra)
+        self.assertEqual((s.b, wrong, extra), ({"a": self.B, "b": self.A}, [], []))
+
+
 class Translate(unittest.TestCase):
     def test_demo_commands(self):
         data = demo()

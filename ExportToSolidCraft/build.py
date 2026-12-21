@@ -152,9 +152,28 @@ def dist(a, b):
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
 
 
+def rename_bodies(s, pairs):
+    """Rename bodies [(from, to)], those that trade names among themselves through temporary names.
+    Returns [(from, to, SolidCraft's answer)] for the ones that failed; they keep their name."""
+    pairs = [(a, b) for a, b in pairs if a != b]
+    sources = {a for a, _ in pairs}
+    direct = [(a, a, b) for a, b in pairs if b not in sources]
+    via = []
+    for i, (a, b) in enumerate(p for p in pairs if p[1] in sources):
+        t = "__rename%d" % i
+        via.append((a, t if s.execute("body.rename", {"body": a, "name": t})[0] else a, b))
+    failed = []
+    for a, now, b in direct + via:
+        ok, r = s.execute("body.rename", {"body": now, "name": b})
+        if not ok:
+            failed.append((a, b, r))
+            if now != a:
+                s.execute("body.rename", {"body": now, "name": a})
+    return failed
+
+
 def rename_pieces(s, pieces, wanted, after, log):
-    """Name every piece of a split as Fusion does, by centre of mass (through temporary names,
-    since the names are swapped among themselves)."""
+    """Name every piece of a split as Fusion does, by centre of mass."""
     have = s.bodies()
     pieces = [p for p in pieces if p in have and have[p].get("center_of_mass")]
     wanted = [k for k in wanted if k in after and after[k].get("center")]
@@ -165,15 +184,8 @@ def rename_pieces(s, pieces, wanted, after, log):
         p = min(pieces, key=lambda p: dist(have[p]["center_of_mass"], after[k]["center"]))
         pieces.remove(p)
         pairs.append((p, k))
-    tmp = []
-    for i, (p, k) in enumerate(pairs):
-        if p != k:
-            s.execute("body.rename", {"body": p, "name": "__piece%d" % i})
-            tmp.append(("__piece%d" % i, k))
-    for p, k in tmp:
-        ok, r = s.execute("body.rename", {"body": p, "name": k})
-        if not ok:
-            log.append("could not name a split piece %s: %s" % (k, str(r)[:150]))
+    for p, k, r in rename_bodies(s, pairs):
+        log.append("could not name a split piece %s: %s" % (k, str(r)[:150]))
 
 
 def inside_box(p, box, pad=0.01):
@@ -207,16 +219,16 @@ def name_new_bodies(s, created, fusion_new, after, log):
             merged.append(members[0])
         created = merged
         have = s.bodies()
+    pairs = []
     for c in created:
         b = have.get(c)
         if not b or b.get("center_of_mass") is None or not wanted:
             continue
         best = min(wanted, key=lambda k: dist(after[k].get("center", [0, 0, 0]), b["center_of_mass"]))
         wanted.remove(best)
-        if best != c:
-            ok, r = s.execute("body.rename", {"body": c, "name": best})
-            if not ok:
-                log.append("could not name %s as %s: %s" % (c, best, r))
+        pairs.append((c, best))
+    for c, best, r in rename_bodies(s, pairs):
+        log.append("could not name %s as %s: %s" % (c, best, r))
 
 
 def matched_profiles(s, params, match, log, step):
@@ -312,22 +324,28 @@ def mismatched(s, after, skip=(), tol=0.002):
 
 
 def rename_strays(s, after, wrong, extra):
-    """A body SolidCraft has under another name (moved between components) is renamed, not
-    replaced: matched by volume and place."""
+    """A body SolidCraft has under another name (moved between components, or two that swapped
+    names) is renamed, not replaced: matched by volume and place."""
     have = s.bodies()
-    for x in list(extra):
+    pairs, left = [], list(wrong)
+    for x in extra + [k for k in wrong if k in have]:
         b = have.get(x, {})
         if b.get("volume_mm3") is None:
             continue
-        for k in list(wrong):
+        for k in left:
             v = after.get(k, {})
-            if (v.get("volume") and abs(b["volume_mm3"] - v["volume"]) <= 0.002 * v["volume"]
+            if (k != x and v.get("volume") and abs(b["volume_mm3"] - v["volume"]) <= 0.002 * v["volume"]
                     and dist(v.get("center", [0, 0, 0]), b.get("center_of_mass", [1e9] * 3)) < 0.1 + 1e-4 * v["volume"] ** (1 / 3)):
-                ok, _ = s.execute("body.rename", {"body": x, "name": k})
-                if ok:
-                    wrong.remove(k)
-                    extra.remove(x)
+                pairs.append((x, k))
+                left.remove(k)
                 break
+    failed = {a for a, _, _ in rename_bodies(s, pairs)}
+    for x, k in pairs:
+        if x not in failed:
+            wrong.remove(k)
+            s.offsets.pop(k, None)  # it was the other body's
+            if x in extra:
+                extra.remove(x)
 
 
 def replace_with_fusion(s, exporter, step, wrong, extra, log):
@@ -470,6 +488,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
     failed, replaced = Watched("failed", event), Watched("fusion", event)
     checked = set()
     end_checked = False
+    comp_ids = {}  # component name -> SolidCraft component id (an imported STEP can use the same name)
     occ_ids = {}  # component name -> occurrence id of an inserted design
     sketch_ids = {}  # sketch name -> SolidCraft feature id
     final_names = {}  # "component/body" -> the plain name it got at the end
@@ -508,6 +527,8 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
             if "paths" in params:  # placements named by component, from earlier replies
                 params = dict(params, paths=[[occ_ids.get(p[len("@occurrence:"):], p) if isinstance(p, str) and p.startswith("@occurrence:") else p
                                               for p in path] for path in params["paths"]])
+            if c["command"] in ("component.move_bodies", "occurrence.copy"):
+                params = dict(params, component=comp_ids.get(params["component"], params["component"]))
             if c["command"] == "solid.split_body" and params.get("sketch") in sketch_ids:
                 params = dict(params, sketch=sketch_ids[params["sketch"]])
             if c["command"] == "sketch.create":
@@ -561,6 +582,12 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 if ok2:
                     ok, r = ok2, r2
                     log.append("step %s solid.extrude: built one region at a time (%s)" % (step, " ".join(str(first).split())[:110]))
+            if not ok and c["command"] == "sketch.dimension" and "driven: true" in str(r):
+                # The constraints already settle it: keep it as a reference dimension.
+                ok, r2 = s.execute("sketch.dimension", dict(params, driven=True))
+                if ok:
+                    r = r2
+                    log.append("step %s sketch.dimension %s: kept as a reference dimension" % (step, params.get("value")))
             if not ok:
                 msg = "step %s %s %s: %s" % (step, c["command"], json.dumps(c["params"])[:200], " ".join(str(r).split())[:300])
                 (dropped if c["optional"] else failed).append(msg)
@@ -573,6 +600,10 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 final_names[c["params"]["body"]] = c["params"]["name"]
                 if c["params"]["body"] in s.offsets:
                     s.offsets[c["params"]["name"]] = s.offsets.pop(c["params"]["body"])
+            if c["command"] == "component.create" and isinstance(r, dict):
+                cid = r.get("component", r.get("id"))
+                if cid is not None:
+                    comp_ids[c["params"]["name"]] = cid
             if c["command"] == "component.insert_design" and isinstance(r, dict) and r.get("occurrence") is not None:
                 occ_ids[c["params"].get("name")] = r["occurrence"]
             if c["command"] == "sketch.point" and isinstance(r, dict) and params.get("id") and r.get("point") not in (None, params["id"]):

@@ -528,8 +528,18 @@ class AllCreatedHandler(adsk.core.CommandCreatedEventHandler):
             cmd.okButtonText = "Export"
             inputs = cmd.commandInputs
             dd = inputs.addDropDownCommandInput("project", "Project", adsk.core.DropDownStyles.TextListDropDownStyle)
-            active = app.data.activeProject
-            names = [app.data.dataProjects.item(i).name for i in range(app.data.dataProjects.count)]
+            try:  # Fusion raises while its Data Panel is still loading the projects
+                active = app.data.activeProject
+            except RuntimeError:
+                active = None
+            try:
+                names = [app.data.dataProjects.item(i).name for i in range(app.data.dataProjects.count)]
+            except RuntimeError:
+                names = []
+            if not names:
+                app.userInterface.messageBox("Fusion hasn't loaded your projects yet. Open the Data Panel, "
+                                             "wait for the list, then try again.")
+                return
             for name in names:
                 dd.listItems.add(name, bool(active and name == active.name))
             dd.listItems.add(ALL_PROJECTS, not (active and active.name in names))

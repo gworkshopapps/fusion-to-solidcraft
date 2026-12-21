@@ -12,6 +12,8 @@ import adsk.fusion
 import math
 import traceback
 
+from translate import expand, thin
+
 CM = 10.0  # Fusion's internal unit is the centimetre
 
 
@@ -73,9 +75,23 @@ def face_point(design, face):
     return world_point(design, comp, native.pointOnFace)
 
 
+_model = {}  # model parameter (d40) -> its expression, of the design being read
+
+
+def read_model_parameters(design):
+    _model.clear()
+    try:
+        user = {p.name for p in design.userParameters}
+        for p in design.allParameters:
+            if p.name not in user:
+                _model[p.name] = p.expression
+    except Exception:  # then expressions stay as Fusion has them
+        pass
+
+
 def expr(param):
     try:
-        return param.expression
+        return expand(param.expression, _model)
     except Exception:
         return None
 
@@ -126,7 +142,7 @@ def read_sketch(design, sk):
             try:
                 ev = c.geometry.evaluator
                 _, pa, pb = ev.getParameterExtents()
-                d["samples"] = [[mm(q.x), mm(q.y)] for q in ev.getStrokes(pa, pb, 0.001)[1]][:500]
+                d["samples"] = thin([[mm(q.x), mm(q.y)] for q in ev.getStrokes(pa, pb, 0.001)[1]])
             except Exception:
                 pass
         curves.append(d)
@@ -355,7 +371,7 @@ def extent(e, design=None):
             pass
     if hasattr(e, "distance"):
         try:
-            d["expr"] = e.distance.expression
+            d["expr"] = expr(e.distance)
             d["value"] = mm(e.distance.value)
         except Exception:
             pass
@@ -414,18 +430,18 @@ def read_extrude(design, f, sketches):
     try:
         d["symmetric"] = isinstance(f.extentOne, adsk.fusion.SymmetricExtentDefinition)
         if d["symmetric"]:
-            d["one"]["expr"] = f.extentOne.distance.expression
+            d["one"]["expr"] = expr(f.extentOne.distance)
             d["one"]["whole"] = f.extentOne.isFullLength
     except Exception:
         pass
     try:
         if f.taperAngleOne and abs(f.taperAngleOne.value) > 1e-12:
-            d["taper"] = f.taperAngleOne.expression
+            d["taper"] = expr(f.taperAngleOne)
     except Exception:
         pass
     st = f.startExtent
     if isinstance(st, adsk.fusion.OffsetStartDefinition):
-        d["start_offset"] = st.offset.expression
+        d["start_offset"] = expr(st.offset)
     elif isinstance(st, adsk.fusion.FromEntityStartDefinition):
         d["start"] = type(st).__name__
         try:
@@ -855,6 +871,7 @@ def placements(design):
 def extract(design, start=0, stop=None, sketches=None, rollback=True, on_step=None):
     """Timeline steps [start, stop). `on_step(index, name)` is called before each one is read;
     when it raises (a cancel), the timeline is put back as it was."""
+    read_model_parameters(design)
     tl = design.timeline
     marker = tl.markerPosition
     stop = tl.count if stop is None else min(stop, tl.count)
@@ -932,7 +949,8 @@ def read_design(design, name, on_step=None, history=True):
 
 
 def parameters(design):
-    return [{"name": p.name, "expression": p.expression, "unit": p.unit, "comment": p.comment}
+    read_model_parameters(design)
+    return [{"name": p.name, "expression": expand(p.expression, _model), "unit": p.unit, "comment": p.comment}
             for p in design.userParameters]
 
 
