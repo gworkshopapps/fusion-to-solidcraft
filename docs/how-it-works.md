@@ -35,6 +35,9 @@ reads Fusion timelines.
   extrudes, read the regions from the feature's start faces.
 - STEP export leaves out hidden bodies, and it renames duplicate body names.
 - Lengths in the API are in cm.
+- A fitted spline is a B-spline of degree 5. It is marked rational, with all its weights equal.
+- A closed fitted spline has as many knots as control points: the first knot is there `degree`
+  times and the last one once. Repeating both ends to `degree + 1` gives the same curve, clamped.
 - A rectangular pattern's direction entity can point opposite to the direction Fusion actually
   uses.
 - For a two-sided extrude, the solid lies between the two ends.
@@ -49,6 +52,8 @@ reads Fusion timelines.
   and come in with `link: false`, so the STEP files aren't needed afterwards.
 - A sketch point drawn exactly on an existing point isn't made; the reply names the existing one,
   and later constraints use that.
+- `sketch.spline.control_knots` takes no id: the reply names the curve, and its ends are that name
+  with `.start` and `.end`. Unequal weights are taken at degree 2 only.
 - SolidCraft 0.53 builds one body from several touching sketch regions at once, but later cuts on
   that body fail ("SMLib's result is not a closed solid"), and some such extrudes are refused
   ("Face has Coincident Edges"). Extruding one region at a time and joining the pieces avoids

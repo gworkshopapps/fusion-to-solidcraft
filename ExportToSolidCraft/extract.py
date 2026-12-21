@@ -110,6 +110,18 @@ def lp(p):
     return [mm(g.x), mm(g.y)]
 
 
+def nurbs(curve):
+    """The curve's exact B-spline in sketch coordinates; None if it has none or leaves the sketch's plane."""
+    g = curve.geometry
+    if not isinstance(g, adsk.core.NurbsCurve3D):
+        g = g.asNurbsCurve  # ellipses
+    ok, pts, degree, knots, rational, weights, _ = g.getData()
+    if not ok or any(abs(p.z) > 1e-6 for p in pts):
+        return None
+    return {"points": [[mm(p.x), mm(p.y)] for p in pts], "degree": degree, "knots": list(knots),
+            "weights": list(weights) if rational else None}
+
+
 def read_sketch(design, sk):
     ids = {}  # entityToken -> our id
 
@@ -144,6 +156,14 @@ def read_sketch(design, sk):
                 _, pa, pb = ev.getParameterExtents()
                 d["samples"] = thin([[mm(q.x), mm(q.y)] for q in ev.getStrokes(pa, pb, 0.001)[1]])
             except Exception:
+                pass
+            try:
+                d["nurbs"] = nurbs(c)
+            except Exception:
+                pass
+            try:
+                d.update(a=ids.get(tok(c.startSketchPoint)), b=ids.get(tok(c.endSketchPoint)))
+            except Exception:  # an ellipse has no ends
                 pass
         curves.append(d)
     cons = []

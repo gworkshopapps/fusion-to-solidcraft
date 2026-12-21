@@ -138,14 +138,50 @@ def probe(cli):
 
 
 def renamed(v, names):
-    """`v` with every sketch point id that SolidCraft merged into another point replaced by it."""
+    """`v` with every sketch id that SolidCraft has under another name replaced by it: a point merged
+    into another one, a spline, or the several lines drawn for a spline."""
     if isinstance(v, str):
         return names.get(v, v)
     if isinstance(v, list):
-        return [renamed(x, names) for x in v]
+        out = []
+        for x in v:
+            y = renamed(x, names)
+            out += y if isinstance(x, str) and isinstance(y, list) else [y]
+        return out
     if isinstance(v, dict):
         return {k: renamed(x, names) for k, x in v.items()}
     return v
+
+
+def curve_names(v, splines):
+    """A feature's parameters with the splines among its sketch curves called as SolidCraft calls
+    them. `splines` is sketch name -> {our id: SolidCraft's}."""
+    if isinstance(v, list):
+        return [curve_names(x, splines) for x in v]
+    if not isinstance(v, dict):
+        return v
+    v = {k: curve_names(x, splines) for k, x in v.items()}
+    for sketch, key in (("sketch", "profiles"), ("path_sketch", "path")):
+        names = splines.get(v.get(sketch)) if isinstance(v.get(sketch), str) else None
+        if names and key in v:
+            v[key] = renamed(v[key], names)
+    return v
+
+
+def draw_spline(s, c, params, log):
+    """Draws a spline exactly, or as its line pieces where SolidCraft refuses it. (ok, reply, names)"""
+    cid, lines = c["curve"], c["params"] if c["command"] == "sketch.line" else c["lines"]
+    ok, r = s.execute(c["command"], params)
+    if c["command"] != "sketch.line":
+        if ok:
+            n = r["created"]["curves"][0]
+            if c["construction"]:
+                s.execute("sketch.construction", {"curves": [n], "value": True})
+            return ok, r, {cid: n, cid + ".start": n + ".start", cid + ".end": n + ".end"}
+        log.append("step %s: a spline drawn as %d straight pieces (%s)" % (c.get("step"), len(lines["ids"]), " ".join(str(r).split())[:120]))
+        ok, r = s.execute("sketch.line", lines)
+    ids = lines["ids"]
+    return ok, r, {cid: ids, cid + ".start": ids[0] + ".start", cid + ".end": ids[-1] + ".end"}
 
 
 def dist(a, b):
@@ -492,7 +528,8 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
     occ_ids = {}  # component name -> occurrence id of an inserted design
     sketch_ids = {}  # sketch name -> SolidCraft feature id
     final_names = {}  # "component/body" -> the plain name it got at the end
-    merged = {}  # sketch point id -> the existing point SolidCraft merged it into (this sketch)
+    merged = {}  # our sketch id -> SolidCraft's, where they differ: merged points, splines (this sketch)
+    splines = {}  # sketch name -> its `merged`, for the features that use the sketch
     last_step = None
     try:
         for i, c in enumerate(commands):
@@ -523,6 +560,8 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 if exporter is None:
                     failed.append("step %s %s: no SolidCraft equivalent yet" % (step, c.get("step_name")))
                 continue  # the check after the step brings in Fusion's result
+            if not c["command"].startswith("sketch."):
+                c = dict(c, **{k: curve_names(c[k], splines) for k in ("params", "alts", "tries") if c.get(k)})
             params = c["params"]
             if "paths" in params:  # placements named by component, from earlier replies
                 params = dict(params, paths=[[occ_ids.get(p[len("@occurrence:"):], p) if isinstance(p, str) and p.startswith("@occurrence:") else p
@@ -532,7 +571,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
             if c["command"] == "solid.split_body" and params.get("sketch") in sketch_ids:
                 params = dict(params, sketch=sketch_ids[params["sketch"]])
             if c["command"] == "sketch.create":
-                merged = {}
+                merged = splines[params["name"]] = {}
             elif merged and c["command"].startswith("sketch."):
                 params = renamed(params, merged)
                 if c["command"] == "sketch.constraint.coincident" and params.get("a") == params.get("b"):
@@ -548,7 +587,10 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 # (SolidCraft 0.53): one region at a time, joined when they are named.
                 ok, r = by_region(s, params)
                 regions = False
-            if not ok:
+            if c.get("curve"):
+                ok, r, names = draw_spline(s, c, params, log)
+                merged.update(names)
+            elif not ok:
                 ok, r = s.execute(c["command"], params)
             first = r
             if ok and before is not None and not delta_matches(before, totals(s), c["delta"]):

@@ -78,7 +78,9 @@ run goes on.
 - Parameters, with their expressions
 - Design units
 - Sketches on their exact planes: lines, arcs and circles, with constraints and driving
-  dimensions. Projected geometry is kept fixed. Splines become short lines for now.
+  dimensions. Projected geometry is kept fixed.
+- Splines and ellipses, as exact curves. One that SolidCraft can't hold exactly (more than 500
+  control points, for example) is drawn as short lines, and the report says so.
 - Extrude: distance, two sides, symmetric, taper, start offset, through all, and To Object /
   From Object; new, join, cut and intersect
 - Revolve, loft (without rails), fillet, chamfer, mirror (bodies and features), circular and

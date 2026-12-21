@@ -63,6 +63,35 @@ class Expressions(unittest.TestCase):
         self.assertEqual(translate.thin(pts[:20]), pts[:20])
 
 
+class Splines(unittest.TestCase):
+    N = {"points": [[0, 0], [5, 12], [15, 12], [25, 5], [30, 0]], "degree": 3, "knots": [2, 2, 2, 2, 3, 4, 4, 4, 4], "weights": None}
+
+    def test_exact(self):
+        self.assertEqual(translate.exact_spline(self.N), {k: self.N[k] for k in ("points", "degree", "knots")})
+        self.assertNotIn("weights", translate.exact_spline(dict(self.N, weights=[2] * 5)))
+        conic = {"points": [[1, 0], [1, 1], [0, 1]], "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 0.7, 1]}
+        self.assertEqual(translate.exact_spline(conic)["weights"], [1, 0.7, 1])
+
+    def test_closed(self):
+        n = {"points": [[0, 0], [9, 0], [9, 9], [0, 9], [0, 0]], "degree": 3, "knots": [0, 0, 0, 0.5, 1], "weights": None}
+        self.assertEqual(translate.exact_spline(n)["knots"], [0, 0, 0, 0, 0.5, 1, 1, 1, 1])
+        self.assertIsNone(translate.exact_spline(dict(n, points=n["points"][:4] + [[1, 0]])))
+        self.assertIsNone(translate.exact_spline(dict(n, knots=[0, 0.2, 0.4, 0.5, 1])))
+
+    def test_not_exact(self):
+        for change in ({"weights": [1, 2, 1, 1, 1]}, {"knots": [0, 1, 2, 3, 4, 5, 6, 7, 8]}, {"knots": [0, 0, 0, 1, 1, 1]},
+                       {"knots": [1] * 9}, {"degree": 10}):
+            self.assertIsNone(translate.exact_spline(dict(self.N, **change)), change)
+        self.assertIsNone(translate.exact_spline(None))
+
+    def test_names(self):
+        names = {"Logo": {"C5": "s1", "C6": ["C6_0", "C6_1"]}}
+        self.assertEqual(build.curve_names({"sketch": "Logo", "name": "C5", "profiles": [{"curves": ["C5", "C1", "C6"]}]}, names),
+                         {"sketch": "Logo", "name": "C5", "profiles": [{"curves": ["s1", "C1", "C6_0", "C6_1"]}]})
+        self.assertEqual(build.curve_names({"sketch": "A", "profiles": [{"curves": ["C5"]}], "path_sketch": "Logo", "path": ["C5"]}, names),
+                         {"sketch": "A", "profiles": [{"curves": ["C5"]}], "path_sketch": "Logo", "path": ["s1"]})
+
+
 class Names:
     """Stands in for SolidCraft's session: refuses a name another body has."""
 
@@ -170,6 +199,54 @@ class Build(unittest.TestCase):
         self.assertIn("0 failed", text)
         self.assertIn("1 steps brought in as Fusion's result", text)
         self.assertIn("all match Fusion", text)
+
+    def spline_design(self, **change):
+        """A 5 mm plate between a line and a spline, as extract.py reads it. The spline is a cubic Bezier."""
+        P = [[0, 0], [0, 40], [60, 40], [60, 0]]
+        at = [[sum(c * p[i] for c, p in zip(((1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t ** 3), P)) for i in (0, 1)]
+              for t in (j / 20 for j in range(21))]
+        flags = {"construction": False, "ref": False, "fixed": False}
+        nurbs = dict({"points": P, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": None}, **change)
+        sketch = {"name": "Logo", "uid": "c/Logo#0", "component": "c", "frame": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]},
+                  "points": [{"id": "P0", "at": [0.0, 0.0], "fixed": False, "ref": False}, {"id": "P1", "at": [60.0, 0.0], "fixed": False, "ref": False}],
+                  "curves": [dict(flags, id="C0", kind="line", a="P1", b="P0"),
+                             dict(flags, id="C1", kind="SketchFittedSpline", samples=at, nurbs=nurbs, a="P0", b="P1")],
+                  "constraints": [{"kind": "Horizontal", "line": "C0"}],
+                  "dimensions": [{"kind": "Linear", "driving": True, "expr": "width", "orientation": 1, "entityOne": "P0", "entityTwo": "P1"}]}
+        # area under the spline: 1440 mm2, its centre at (30, 90 / 7)
+        after = {"c/logo": {"volume": 7200.0, "center": [30, 90 / 7, 2.5], "bbox": [[0, 0, 0], [60, 30, 5]]}}
+        extrude = {"operation": "new", "two_sided": False, "symmetric": False, "one": {"type": "DistanceExtentDefinition", "expr": "5 mm"},
+                   "bodies": ["c/logo"], "profiles": [{"sketch": "c/Logo#0", "loops": [{"outer": True, "curves": ["C0", "C1"]}], "point": [30, 10]}]}
+        return {"document": "d", "units": "mm", "parameters": [{"name": "width", "expression": "60 mm"}], "occurrences": [], "count": 2, "steps": [
+            {"index": 0, "name": "Logo", "type": "Sketch", "sketch": sketch, "after": {}},
+            {"index": 1, "name": "Extrude1", "type": "ExtrudeFeature", "component": "c", "feature": extrude, "after": after}]}
+
+    def test_spline_is_exact(self):
+        text = "\n".join(build.build(self.spline_design(), os.path.join(self.d, "spline" + self.ext), build.DEFAULT_CLI))
+        self.assertIn(" 0 failed, 0 optional dropped", text)
+        self.assertIn("all match Fusion", text)
+        self.assertNotIn("straight pieces", text)
+
+    def test_spline_follows_a_parameter(self):
+        out = os.path.join(self.d, "spline" + self.ext)
+        build.build(self.spline_design(), out, build.DEFAULT_CLI)
+        s = build.Session(build.DEFAULT_CLI, self.d)
+        try:
+            self.assertTrue(s.execute("doc.open", {"path": out})[0])
+            ok, r = s.execute("parameters.change", {"name": "width", "expression": "70 mm"})
+            self.assertTrue(ok, r)
+            self.assertFalse(r.get("errors"), r)
+            (body,) = s.bodies().values()
+            self.assertGreater(body["volume_mm3"], 7300)
+        finally:
+            s.close()
+
+    def test_spline_as_lines(self):
+        """Not exact in SolidCraft (translate.py), or refused by it (build.py): straight pieces, still one closed profile."""
+        for change in ({"weights": [1, 2, 1, 1]}, {"points": [[0, 0], [0, 40], [60, 40], [float("1e300"), 0]]}):
+            text = "\n".join(build.build(self.spline_design(**change), os.path.join(self.d, "lines" + self.ext), build.DEFAULT_CLI))
+            self.assertIn("20 straight pieces", text)
+            self.assertIn(" 0 failed, 0 optional dropped", text)
 
     def test_regions_one_at_a_time(self):
         """Two touching regions extruded one by one, then joined into the one body Fusion has."""

@@ -51,6 +51,32 @@ def thin(points, most=500):
     return points if n <= most else [points[round(i * (n - 1) / (most - 1))] for i in range(most)]
 
 
+def exact_spline(n):
+    """extract's B-spline as sketch.spline.control_knots takes it, or None where SolidCraft can't
+    have it exactly: more than 500 points, unequal weights at another degree than 2, or knots
+    that aren't clamped."""
+    if not n:
+        return None
+    pts, d, k, w = n["points"], n["degree"], n["knots"], n.get("weights")
+    if len(k) == len(pts) and pts[0] == pts[-1]:
+        # A closed spline: Fusion gives the first knot `degree` times and the last one once.
+        k = k[:1] + k + k[-1:] * d
+    if not (1 <= d <= 9 and d < len(pts) <= 500 and len(k) == len(pts) + d + 1):
+        return None
+    eps = 1e-9 * (k[-1] - k[0])
+    if eps <= 0 or k[d] - k[0] > eps or k[-1] - k[-1 - d] > eps:
+        return None
+    inner = k[d + 1:-1 - d]
+    if any(inner.count(v) > d for v in inner):
+        return None
+    out = {"points": pts, "degree": d, "knots": [k[0]] * (d + 1) + inner + [k[-1]] * (d + 1)}
+    if w and max(w) - min(w) > 1e-9 * max(w):
+        if d != 2 or min(w) <= 0:
+            return None
+        out["weights"] = w
+    return out
+
+
 def is_zero(e):
     return not e or re.fullmatch(r"\s*[-+]?0*\.?0*\s*(mm|cm|m|in|ft|\"|')?\s*", e) is not None
 
@@ -265,9 +291,19 @@ class Translator:
                 ref.setdefault(c["center"], cid + ".center")
             elif c.get("samples"):
                 s = c["samples"]
-                self.emit("sketch.line", dict(points=s, ids=["%s_%d" % (cid, i) for i in range(len(s) - 1)], **cons))
-                self.note("%s: %s drawn as %d straight pieces" % (name, k, len(s) - 1))
-                continue
+                lines = dict(points=s, ids=["%s_%d" % (cid, i) for i in range(len(s) - 1)], **cons)
+                spline = exact_spline(c.get("nurbs"))
+                if spline:
+                    # SolidCraft names the curve itself: build.py learns the name from the reply.
+                    self.emit("sketch.spline.control_knots", spline, curve=cid, lines=lines, construction=c["construction"])
+                else:
+                    self.emit("sketch.line", lines, curve=cid)
+                    self.note("%s: %s drawn as %d straight pieces" % (name, k, len(s) - 1))
+                # SolidCraft joins the ends of lines and arcs drawn onto a point, not those of a spline.
+                ends = [(c.get("a") or cid, cid + ".start"), (c.get("b") or (cid if s[0] == s[-1] else None), cid + ".end")]
+                for p, end in ends:
+                    if p and ref.setdefault(p, end) != end and spline:
+                        self.emit("sketch.constraint.coincident", {"a": end, "b": ref[p]}, optional=True)
             else:
                 self.note("%s: %s left out" % (name, k))
                 continue
