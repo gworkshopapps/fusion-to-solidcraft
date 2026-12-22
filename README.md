@@ -101,6 +101,8 @@ component, **From Fusion (no history)**, until they are moved into their own.
 **Not mapped yet** (these come in as Fusion's result): hole, patterns along a path, patterns of
 features, sweeps along closed paths, delete face, base features, and sheet metal.
 
+**Not carried over:** mesh bodies. The report names each one.
+
 ## Results
 
 - 65-step furniture design: all 65 steps keep their history, and every body matches Fusion at
