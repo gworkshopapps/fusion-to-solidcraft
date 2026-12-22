@@ -50,7 +50,8 @@ More detail: [docs/how-it-works.md](docs/how-it-works.md).
    as `<name>.report.txt`.
 
 Linked designs are exported as their own SolidCraft designs and linked the same way.
-Fusion's window is busy while the export runs. Large designs take a few minutes. Your Fusion
+Fusion's window is busy while the export runs. Large designs take a few minutes, and **Cancel**
+stops the export. Your Fusion
 design is only read: the timeline is put back where it was and nothing is saved.
 
 A design with no timeline (direct modelling) has no history to carry over. It comes over as its
