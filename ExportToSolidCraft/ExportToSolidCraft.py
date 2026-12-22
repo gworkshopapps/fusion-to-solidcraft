@@ -4,6 +4,7 @@ same for every design of a project."""
 
 import adsk.core
 import adsk.fusion
+import contextlib
 import json
 import os
 import platform
@@ -285,53 +286,55 @@ def convert(app, doc, out, cli, modern, progress, done, status, history=True, ti
                 doc.activate()
                 if not was_open:
                     sub.close(False)
-    title = title or doc.name
-    count = max(design.timeline.count, 1) if history else 1
-    status.seen, status.fusion, status.failed = set(), 0, 0
-    status.show(title=title, phase="Reading the timeline…" if history else "Reading the bodies…",
-                value=0, max=1, kept="–", fusion=0, failed=0)
-    progress.maximumValue = count
+    # The steps keep these numbers until their results have been exported too.
+    with extract.whole_timeline(design) if history else contextlib.nullcontext():
+        title = title or doc.name
+        count = max(design.timeline.count, 1) if history else 1
+        status.seen, status.fusion, status.failed = set(), 0, 0
+        status.show(title=title, phase="Reading the timeline…" if history else "Reading the bodies…",
+                    value=0, max=1, kept="–", fusion=0, failed=0)
+        progress.maximumValue = count
 
-    def on_step(i, name):
-        progress.message = "%s: reading step %d of %d" % (title, i + 1, count)
-        progress.progressValue = i
-        status.show(phase="Reading step %d of %d: %s" % (i + 1, count, name), value=i, max=2 * count)
-        if progress.wasCancelled:
-            raise Cancelled()
-
-    data = extract.read_design(design, doc.name, on_step=on_step, history=history)
-    data["notes"] = data.get("notes", []) + list(dict.fromkeys(notes))
-    for m in data["notes"]:
-        status.line("note", m)
-    for st in data["steps"]:
-        if st.get("error"):
-            status.line("note", "%s: couldn't read it (%s)" % (st["name"], st["error"]))
-    # What Fusion says and its own results of single steps are only needed while building.
-    work = work_folder(os.path.splitext(out)[0])
-    with open(os.path.join(work, "design.json"), "w", encoding="utf-8") as f:
-        json.dump(data, f)
-    progress.message = "%s: building in SolidCraft…" % title
-    status.show(phase="Building in SolidCraft…")
-
-    def tick(i, n, name):
-        if name:
-            status.seen.add(name)
-        if i % 10 == 0:
-            progress.maximumValue = max(n, 1)
+        def on_step(i, name):
+            progress.message = "%s: reading step %d of %d" % (title, i + 1, count)
             progress.progressValue = i
-            progress.message = "%s: building in SolidCraft (%d of %d)" % (title, i, n)
-            status.show(phase="Building in SolidCraft: %s" % (name or "finishing"), value=count + count * i / max(n, 1),
-                        max=2 * count, kept=max(len(status.seen) - status.fusion, 0))
+            status.show(phase="Reading step %d of %d: %s" % (i + 1, count, name), value=i, max=2 * count)
             if progress.wasCancelled:
                 raise Cancelled()
 
-    try:
-        report = build.build(data, out, cli, exporter=Exporter(design, work, final=not history), tick=tick, event=status.line)
-    finally:
-        if modern and not settings().get("keep_working_files"):
-            shutil.rmtree(work, ignore_errors=True)
-    status.show(value=1, max=1, kept=max(len(status.seen) - status.fusion, 0))
-    return report
+        data = extract.read_design(design, doc.name, on_step=on_step, history=history)
+        data["notes"] = data.get("notes", []) + list(dict.fromkeys(notes))
+        for m in data["notes"]:
+            status.line("note", m)
+        for st in data["steps"]:
+            if st.get("error"):
+                status.line("note", "%s: couldn't read it (%s)" % (st["name"], st["error"]))
+        # What Fusion says and its own results of single steps are only needed while building.
+        work = work_folder(os.path.splitext(out)[0])
+        with open(os.path.join(work, "design.json"), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        progress.message = "%s: building in SolidCraft…" % title
+        status.show(phase="Building in SolidCraft…")
+
+        def tick(i, n, name):
+            if name:
+                status.seen.add(name)
+            if i % 10 == 0:
+                progress.maximumValue = max(n, 1)
+                progress.progressValue = i
+                progress.message = "%s: building in SolidCraft (%d of %d)" % (title, i, n)
+                status.show(phase="Building in SolidCraft: %s" % (name or "finishing"), value=count + count * i / max(n, 1),
+                            max=2 * count, kept=max(len(status.seen) - status.fusion, 0))
+                if progress.wasCancelled:
+                    raise Cancelled()
+
+        try:
+            report = build.build(data, out, cli, exporter=Exporter(design, work, final=not history), tick=tick, event=status.line)
+        finally:
+            if modern and not settings().get("keep_working_files"):
+                shutil.rmtree(work, ignore_errors=True)
+        status.show(value=1, max=1, kept=max(len(status.seen) - status.fusion, 0))
+        return report
 
 
 def convert_any(app, doc, out, cli, modern, progress, done, status, title=None):

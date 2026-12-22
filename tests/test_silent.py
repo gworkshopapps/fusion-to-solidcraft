@@ -85,7 +85,7 @@ class Files(unittest.TestCase):
         d.timeline.count = 1
         d.rootComponent.allOccurrences = [linked("New", "1"), linked("New", "1"), linked("New", "2"), linked("Old", "3"), linked("Old", "3")]
         with mock.patch.object(addin, "open_document", return_value=(mock.Mock(), True)), mock.patch.object(addin, "convert_any") as sub, \
-                mock.patch.object(extract, "read_design", return_value={"steps": []}), mock.patch.object(addin, "settings", return_value={}), \
+                mock.patch.object(extract, "read_design", return_value={"steps": []}), mock.patch.object(extract, "whole_timeline"), mock.patch.object(addin, "settings", return_value={}), \
                 mock.patch.object(build, "build", side_effect=lambda data, *a, **k: seen.extend(data["notes"])):
             addin.convert(mock.Mock(), doc, os.path.join(self.d, "Main.sc"), "cli", True, mock.Mock(), {}, mock.Mock(), title="t")
         self.assertEqual(sub.call_count, 1)
@@ -125,7 +125,7 @@ class Files(unittest.TestCase):
                 self.name, self.bRepBodies = name, list(bodies)
         comps = {n: Component(n) for n in names}
         d = mock.Mock()
-        d.allComponents.itemByName = comps.get
+        d.allComponents = list(comps.values())
         d.rootComponent.allOccurrencesByComponent = lambda c: []
         d.exportManager.createSTEPExportOptions = lambda path, comp: (path, comp.name)
 
@@ -159,6 +159,32 @@ class Files(unittest.TestCase):
         bodies[1].refuses = True
         self.assertRaises(RuntimeError, extract.export_step, d, None, ["A"], self.d)
         self.assertEqual([b.on for b in bodies], [False, False])
+
+
+    def test_names_that_would_be_mixed_up(self):
+        class Comp:
+            name, bRepBodies = "1/4 bolt", []
+        class Body:
+            nativeObject, parentComponent = None, Comp
+
+            def __init__(self, name):
+                self.name = name
+                Comp.bRepBodies.append(self)
+        keys = [extract.body_key(b) for b in (Body("Lid"), Body("Pin"), Body("Lid"))]
+        self.assertEqual(keys, ["1\u22154 bolt/Lid", "1\u22154 bolt/Pin", "1\u22154 bolt/Lid (2)"])
+
+    def test_timeline_is_put_back(self):
+        """Also when the export fails: the marker, and the groups that were collapsed."""
+        class Group:
+            def __init__(self, c):
+                self.isCollapsed = c
+        groups = [Group(True), Group(False)]
+        tl = mock.Mock(markerPosition=2, count=5, timelineGroups=groups)
+        tl.moveToEnd = lambda: setattr(tl, "markerPosition", 5)
+        with self.assertRaises(KeyError), extract.whole_timeline(mock.Mock(timeline=tl)):
+            self.assertEqual((tl.markerPosition, [g.isCollapsed for g in groups]), (5, [False, False]))
+            raise KeyError
+        self.assertEqual((tl.markerPosition, [g.isCollapsed for g in groups]), (2, [True, False]))
 
 
 class Commands(unittest.TestCase):

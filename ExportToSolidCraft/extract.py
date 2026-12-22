@@ -9,6 +9,7 @@ put back where it was.
 
 import adsk.core
 import adsk.fusion
+import contextlib
 import math
 import traceback
 
@@ -51,16 +52,44 @@ def occ_transform(design, comp):
     return occs.item(0).transform2
 
 
-def comp_path(design, comp):
-    if comp == design.rootComponent:
-        return None
-    return comp.name
+def cname(comp):
+    """A component's name without the "/" that parts it from the body's in body_key: a division
+    slash looks the same."""
+    return comp.name.replace("/", "\u2215")
 
 
 def body_key(body):
-    """A body's name, unique across the design: component/body."""
+    """A body's name, unique across the design: component/body, numbered when its component has
+    more than one body of that name."""
     native = body.nativeObject or body
-    return "%s/%s" % (native.parentComponent.name, native.name)
+    comp = native.parentComponent
+    same = [b for b in comp.bRepBodies if b.name == native.name]
+    n = next((i for i, b in enumerate(same) if b == native), 0)
+    return "%s/%s%s" % (cname(comp), native.name, " (%d)" % (n + 1) if n else "")
+
+
+@contextlib.contextmanager
+def whole_timeline(design):
+    """The timeline with its marker at the end and its groups open (a collapsed group stands for
+    its steps, which then can't be read), put back as it was afterwards."""
+    tl = design.timeline
+    marker, at_end = tl.markerPosition, tl.markerPosition >= tl.count
+    groups = [g for g in items(tl.timelineGroups) if g.isCollapsed]
+    try:
+        if not at_end:
+            tl.moveToEnd()
+        for g in groups:
+            g.isCollapsed = False
+        yield
+    finally:
+        tl.moveToEnd()
+        for g in groups:
+            try:
+                g.isCollapsed = True
+            except Exception:  # the marker still goes back
+                pass
+        if not at_end:
+            tl.markerPosition = marker
 
 
 def world_point(design, comp, p):
@@ -536,7 +565,7 @@ def read_feature(design, f, sketches):
     if t in ("CopyPasteBody", "CutPasteBody"):
         return {"sources": [body_key(b) for b in items(f.sourceBody) if isinstance(b, adsk.fusion.BRepBody)],
                 "bodies": [body_key(b) for b in f.bodies],
-                "into": f.parentComponent.name}
+                "into": cname(f.parentComponent)}
     if t == "MoveFeature":
         m = f.transform
         return {"bodies_in": [body_key(b) for b in items(f.inputEntities) if isinstance(b, adsk.fusion.BRepBody)],
@@ -682,7 +711,7 @@ def pattern_input(e):
     if isinstance(e, adsk.fusion.BRepBody):
         return body_key(e)
     try:
-        return {"feature": e.name, "type": type(e).__name__, "component": e.parentComponent.name}
+        return {"feature": e.name, "type": type(e).__name__, "component": cname(e.parentComponent)}
     except Exception:
         return {"type": type(e).__name__}
 
@@ -882,7 +911,7 @@ def placements(design):
     """Every component's (first) placement as a row-major 4x4 in cm, for steps that move them."""
     out = {}
     for o in design.rootComponent.allOccurrences:
-        name = o.component.name
+        name = cname(o.component)
         if name not in out:
             out[name] = [round(v, 9) for v in o.transform2.asArray()]
     return out
@@ -915,22 +944,22 @@ def extract(design, start=0, stop=None, sketches=None, rollback=True, on_step=No
                 if t == "Sketch":
                     s = read_sketch(design, e)
                     s["uid"] = sketch_uid(e)
-                    s["component"] = e.parentComponent.name
+                    s["component"] = cname(e.parentComponent)
                     sketches[e.entityToken] = {"uid": s["uid"], "ids": s["ids"]}
                     del s["ids"]
                     step["sketch"] = s
                 elif t == "Occurrence":
-                    step["component"] = e.component.name
+                    step["component"] = cname(e.component)
                     if e.isReferencedComponent:
                         step["linked"] = e.documentReference.dataFile.name if e.documentReference else e.component.name
-                    step["parent"] = e.assemblyContext.component.name if e.assemblyContext else None
+                    step["parent"] = cname(e.assemblyContext.component) if e.assemblyContext else None
                     step["matrix"] = [round(v, 9) for v in e.transform2.asArray()]
                 elif t == "ConstructionPlane":
                     g = e.geometry
                     step["plane"] = {"origin": pt3(g.origin), "normal": vec(g.normal)}
                 else:
                     try:
-                        step["component"] = e.parentComponent.name
+                        step["component"] = cname(e.parentComponent)
                     except Exception:
                         pass
                     step["feature"] = read_feature(design, e, sketches)
@@ -971,6 +1000,8 @@ def read_design(design, name, on_step=None, history=True):
     else:
         data["steps"] = [{"index": 0, "name": "Geometry", "type": "Geometry", "suppressed": False, "after": bodies_now(design)}]
     data["looks"] = looks(design)
+    data["notes"] = ["mesh body %s (%s): not carried over, only solids and surfaces are" % (m.name, comp.name)
+                     for comp in design.allComponents for m in comp.meshBodies]
     return data
 
 
@@ -983,10 +1014,10 @@ def parameters(design):
 def components(design):
     out = []
     for occ in design.rootComponent.allOccurrences:
-        d = {"component": occ.component.name, "occurrence": occ.fullPathName,
+        d = {"component": cname(occ.component), "occurrence": occ.fullPathName,
              "matrix": [round(v, 9) for v in occ.transform2.asArray()],
              "bodies": [b.name for b in occ.component.bRepBodies],
-             "parent": occ.assemblyContext.component.name if occ.assemblyContext else None,
+             "parent": cname(occ.assemblyContext.component) if occ.assemblyContext else None,
              "visible": occ.isVisible}
         if occ.isReferencedComponent:
             d["linked"] = occ.documentReference.dataFile.name if occ.documentReference else occ.component.name
@@ -1034,7 +1065,7 @@ def export_step(design, index, components, folder):
         if tl is not None:
             tl.item(index).rollTo(False)
         for n, name in enumerate(components):
-            comp = design.rootComponent if name == design.rootComponent.name else design.allComponents.itemByName(name)
+            comp = next((c for c in design.allComponents if cname(c) == name), None)
             if comp is None:
                 continue
             path = os.path.join(folder, "fusion-%s-%d-%s.step" % ("now" if index is None else "step%d" % index, n,
