@@ -13,12 +13,14 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 
 import translate
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CLI = os.environ.get("SOLIDCRAFT_CLI") or shutil.which("solidcraft-cli") or "solidcraft-cli"
 HOLDER = "From Fusion (no history)"
+START_SECONDS = 60
 REGIONS_FIRST = os.environ.get("F2S_REGIONS", "first") == "first"
 
 
@@ -32,12 +34,28 @@ class Session:
         # body -> (volume, centre) SolidCraft measures more than Fusion for Fusion's own result
         # of it: SolidCraft's volume of some freeform faces is off. Later steps compare changes.
         self.offsets = {}
+        self.residuals = {}  # body -> how far SolidCraft was from Fusion after the last checked step (see drifted)
+        # Another program picked as solidcraft-cli may never answer, and Fusion waits for this.
+        timer = threading.Timer(START_SECONDS, self.p.kill)
+        timer.start()
+        try:
+            self.start()
+        except Exception:
+            self.p.kill()
+            self.close()
+            raise
+        finally:
+            timer.cancel()
+
+    def start(self):
         info = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fusion2solidcraft", "version": "1"}})
         self.version = info.get("result", {}).get("serverInfo", {}).get("version", "")
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         # SolidCraft's tools were renamed along the way: `execute` became `call_command`, and
         # `save` and `undo` became the commands file.save and edit.undo.
         self.tools = {t["name"] for t in self.rpc("tools/list", {}).get("result", {}).get("tools", [])}
+        if not self.tools:
+            raise RuntimeError("not solidcraft-cli")
 
     def send(self, m):
         self.p.stdin.write(json.dumps(m) + "\n")
@@ -118,9 +136,15 @@ class Session:
         return {b["name"]: b for b in m.get("bodies", [])}
 
     def close(self):
-        self.p.stdin.close()
+        try:
+            self.p.stdin.close()
+        except OSError:  # it is gone already
+            pass
         self.p.stdout.close()
-        self.p.wait(timeout=30)
+        try:
+            self.p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
 
 
 def file_name(name):
@@ -359,6 +383,27 @@ def mismatched(s, after, skip=(), tol=0.002):
     return wrong, extra
 
 
+def drifted(s, after):
+    """Bodies whose change since the last checked step differs from Fusion's: a small feature that
+    is missing or misplaced on a large body is far within what `mismatched` allows. Remembers
+    where the bodies are now for the next step."""
+    have, now, out = s.bodies(), {}, []
+    for k, v in after.items():
+        sv, c = have.get(k, {}).get("volume_mm3"), have.get(k, {}).get("center_of_mass")
+        fv, fc = v.get("volume"), v.get("center")
+        if not (sv and c and fv and fc):
+            continue
+        r = now[k] = (sv - fv, [sv * a - fv * b for a, b in zip(c, fc)], fv)
+        old = s.residuals.get(k)
+        if old:
+            step = abs(fv - old[2])
+            size = fv ** (1 / 3) + math.hypot(*fc)
+            if abs(r[0] - old[0]) > 0.05 * step + 1e-5 * fv or dist(r[1], old[1]) > (0.1 + 0.05 * 0.01 * size) * step + 1e-6 * fv * size:
+                out.append(k)
+    s.residuals = now
+    return out
+
+
 def rename_strays(s, after, wrong, extra):
     """A body SolidCraft has under another name (moved between components, or two that swapped
     names) is renamed, not replaced: matched by volume and place."""
@@ -523,7 +568,11 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
     log, dropped = [], []
     failed, replaced = Watched("failed", event), Watched("fusion", event)
     checked = set()
-    end_checked = False
+    befores, b4 = {}, {}  # step -> the bodies before it
+    for st in data["steps"]:
+        befores[st["index"]], b4 = b4, st.get("after", b4)
+    must = {}  # step -> bodies whose change SolidCraft wasn't told or refused: Fusion's result comes in, however small
+    last = next((st for st in reversed(data["steps"]) if "after" in st), None)
     comp_ids = {}  # component name -> SolidCraft component id (an imported STEP can use the same name)
     occ_ids = {}  # component name -> occurrence id of an inserted design
     sketch_ids = {}  # sketch name -> SolidCraft feature id
@@ -540,23 +589,28 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 checked.add(last_step)
                 st = steps[last_step]
                 wrong, extra = mismatched(s, st["after"], skip)
+                small = [k for k in drifted(s, st["after"]) + must.get(last_step, []) if k in st["after"] and k.split("/", 1)[0] not in skip]
+                wrong += [k for k in dict.fromkeys(small) if k not in wrong]
                 if (wrong or extra) and os.environ.get("F2S_DEBUG"):
                     print("step %d mismatch %s extra %s" % (last_step, wrong, extra), file=sys.stderr, flush=True)
                 if (wrong or extra) and exporter is not None:
                     if replace_with_fusion(s, exporter, st, wrong, extra, log):
                         replaced.append("step %d %s: %s" % (last_step, st["name"], ", ".join(wrong) or "extra bodies removed"))
                         wrong, extra = mismatched(s, st["after"], skip)
+                    drifted(s, st["after"])
                 if wrong or extra:
-                    log.append("after step %d %s: %s" % (last_step, st["name"], "; ".join(compare(s, st["after"], last_step, log, skip=skip))))
+                    log.append("after step %d %s: %s" % (last_step, st["name"], "; ".join(compare(s, st["after"], last_step, log, skip=skip))
+                                                         or "not quite Fusion's: %s" % ", ".join(wrong)))
             last_step = step if step is not None else last_step
-            if step is None and last_step is not None and not end_checked and exporter is not None and "after" in data["steps"][-1]:
-                end_checked = True
-                for _ in range(2):  # the end state, once more, before components and copies are set up
-                    wrong, extra = mismatched(s, data["steps"][-1]["after"], skip)
+            if c["command"] == "check.end":
+                for _ in range(2 if exporter is not None and last else 0):
+                    wrong, extra = mismatched(s, last["after"], skip)
                     if not (wrong or extra):
                         break
-                    replace_with_fusion(s, exporter, data["steps"][-1], wrong, extra, log)
+                    replace_with_fusion(s, exporter, last, wrong, extra, log)
+                continue
             if c["command"] == "fusion.fallback":
+                must.setdefault(step, []).extend(c["params"]["bodies"])
                 if exporter is None:
                     failed.append("step %s %s: no SolidCraft equivalent yet" % (step, c.get("step_name")))
                 continue  # the check after the step brings in Fusion's result
@@ -633,6 +687,8 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
             if not ok:
                 msg = "step %s %s %s: %s" % (step, c["command"], json.dumps(c["params"])[:200], " ".join(str(r).split())[:300])
                 (dropped if c["optional"] else failed).append(msg)
+                if step is not None and c["command"].startswith("solid."):
+                    must.setdefault(step, []).extend(translate.changed(befores[step], steps[step].get("after", {})))
                 continue
             if c.get("then_move") and isinstance(r, dict) and r.get("occurrence") is not None:
                 ok2, r2 = s.execute("occurrence.move", {"occurrence": r["occurrence"], "matrix": c["then_move"], "space": "world"})
@@ -657,13 +713,17 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 rename_pieces(s, [c["params"]["body"]] + r.get("created_bodies", []), c["renames"], steps[step].get("after", {}), log)
             elif isinstance(r, dict) and "new" in c:
                 name_new_bodies(s, r.get("created_bodies", []), c["new"], steps[step].get("after", {}), log)
-        final = data["steps"][-1].get("after", {}) if data["steps"] else {}
+        final = last["after"] if last else {}
         final = {final_names.get(k, k): v for k, v in final.items()}
 
         mismatch = compare(s, final, None, log, skip=skip)
+        mismatch += ["%s can't be checked, SolidCraft measures Fusion's own solid %.0f%% off" % (k, 100 * abs(off[0]) / final[k]["volume"])
+                     for k, off in s.offsets.items() if k in final and abs(off[0]) > 0.01 * final[k]["volume"]]
+        if data["steps"] and last is not data["steps"][-1]:
+            mismatch.append("not checked, Fusion's bodies after %s could not be read" % data["steps"][-1]["name"])
         ok, r = s.save(os.path.abspath(out))
         if not ok:
-            failed.append("save: %s" % r)
+            raise RuntimeError("SolidCraft could not save %s: %s" % (out, str(r)[:300]))
     finally:
         s.close()
     report = ["%s -> %s (SolidCraft %s)" % (data["document"], out, s.version or "?"), "",
@@ -671,6 +731,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
               "final bodies: %s" % ("all match Fusion" if not mismatch else "; ".join(mismatch)), ""]
     report += ["FUSION RESULT (no history) " + m for m in replaced]
     report += ["FAILED: " + m for m in failed]
+    report += ["NOTE " + m for m in data.get("notes", [])]
     report += ["NOTE step %s: %s" % n for n in notes]
     report += ["CHECK " + m for m in log]
     report += ["dropped: " + m for m in dropped]

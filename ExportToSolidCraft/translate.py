@@ -77,6 +77,14 @@ def exact_spline(n):
     return out
 
 
+def changed(prev, after):
+    """The bodies a step made or changed, by Fusion's own numbers."""
+    def same(a, b):
+        return (a.get("volume") is not None and b.get("volume") is not None and abs(a["volume"] - b["volume"]) <= 1e-9 * abs(b["volume"]) + 1e-3
+                and math.dist(a.get("center") or [0, 0, 0], b.get("center") or [0, 0, 0]) <= 2e-6)
+    return [k for k, v in after.items() if k not in prev or not same(prev[k], v)]
+
+
 def is_zero(e):
     return not e or re.fullmatch(r"\s*[-+]?0*\.?0*\s*(mm|cm|m|in|ft|\"|')?\s*", e) is not None
 
@@ -93,6 +101,7 @@ class Translator:
         self.sketch_names = {}  # sketch uid -> SolidCraft sketch name
         self.notes = []  # (step index, message) for what could not be carried over
         self.step = None
+        self.links = set()  # the linked placements inserted so far
         self.features = {}  # (component, Fusion feature name) -> SolidCraft feature name
         global ROOT
         ROOT = data["document"].split(" v")[0]
@@ -201,11 +210,22 @@ class Translator:
 
     def linked(self, s):
         """A design inserted from another file: linked to that design converted on its own."""
-        occ = next((o for o in self.data["occurrences"] if o.get("linked") and o["component"] == s["component"]), None)
-        m = occ["matrix"] if occ else s.get("matrix", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0])
+        i = next((i for i, o in enumerate(self.data["occurrences"]) if o["component"] == s["component"] and self.to_link(i, o)), None)
+        if i is None:
+            return self.note("%s: not in the finished design, left out" % s["name"])
+        self.insert_link(i, s["name"])
+
+    def to_link(self, i, o):
+        return o.get("linked") and not o.get("inside_linked") and i not in self.links
+
+    def insert_link(self, i, name):
+        """One placement of a linked design: each has its own."""
+        self.links.add(i)
+        occ = self.data["occurrences"][i]
+        m = occ["matrix"]
         if abs(m[0] - 1) + abs(m[5] - 1) + abs(m[10] - 1) > 1e-9:
-            self.note("%s: the linked design is turned in Fusion; it is inserted unturned" % s["name"])
-        self.emit("component.insert_design", {"path": {"linked": s["linked"]}, "name": s["component"],
+            self.note("%s: the linked design is turned in Fusion; it is inserted unturned" % name)
+        self.emit("component.insert_design", {"path": {"linked": occ["linked"]}, "name": occ["component"],
                                               "translate": ["%.9g mm" % (m[i] * 10) for i in (3, 7, 11)]})
 
     def linked_components(self):
@@ -219,6 +239,10 @@ class Translator:
             if o["component"] not in comps and o["component"] not in skip:
                 comps.append(o["component"])
         self.step = None
+        self.emit("check.end", {})  # build.py: the end state, before components and copies are set up
+        for i, o in enumerate(self.data["occurrences"]):  # placements without a step (a pattern's)
+            if self.to_link(i, o):
+                self.insert_link(i, o["occurrence"])
         for c in comps:
             bodies = [k for k in final if k.split("/", 1)[0] == c]
             self.emit("component.create", {"name": c, "parent": 0, "activate": False})
@@ -796,9 +820,10 @@ class Translator:
 
     def fallback(self, s, new, after):
         """A step SolidCraft has no command for here: its result comes in as a solid."""
-        changed = new + [k for k in s.get("feature", {}).get("bodies", []) if k not in new]
-        self.emit("fusion.fallback", {"bodies": changed}, step_name=s["name"], kind=s.get("type"))
-        self.note("%s (%s): carried over as a solid, without its history" % (s["name"], s.get("type")))
+        bodies = changed(self.prev, after)
+        self.emit("fusion.fallback", {"bodies": bodies}, step_name=s["name"], kind=s.get("type"))
+        self.note("%s (%s): %s" % (s["name"], s.get("type"), "carried over as a solid, without its history" if bodies or "error" in s
+                                   else "left out, it changes no body's volume"))
 
 
 def mat4(a):

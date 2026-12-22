@@ -46,7 +46,9 @@ def save_settings(s):
 
 
 def find_cli(ui):
-    """solidcraft-cli: remembered, next to an installed SolidCraft, or picked once."""
+    """(solidcraft-cli, whether it is a modern one): remembered, next to an installed SolidCraft,
+    or picked once. Only one that answers is taken."""
+    import build
     s = settings()
     exe = "solidcraft-cli.exe" if os.name == "nt" else "solidcraft-cli"
     candidates = [s.get("cli"),
@@ -63,14 +65,22 @@ def find_cli(ui):
             candidates.append(os.path.join(root, "SolidCraft", exe))
     for c in candidates:
         if c and os.path.isfile(c):
-            return c
+            try:
+                return c, build.probe(c)[1]
+            except Exception:
+                pass
     dlg = ui.createFileDialog()
     dlg.title = "Where is solidcraft-cli?"
     if dlg.showOpen() != adsk.core.DialogResults.DialogOK:
-        return None
+        return None, False
+    try:
+        modern = build.probe(dlg.filename)[1]
+    except Exception:
+        ui.messageBox("This is not a working solidcraft-cli:\n" + dlg.filename)
+        return None, False
     s["cli"] = dlg.filename
     save_settings(s)
-    return dlg.filename
+    return dlg.filename, modern
 
 
 def find_app(cli):
@@ -212,22 +222,62 @@ def open_document(app, data_file):
     return app.documents.open(data_file, True), False
 
 
+def file_key(path):
+    """The same for two paths that are one file on a disk that ignores case."""
+    return os.path.normpath(path).lower()
+
+
+def own_path(out, file_id, done):
+    """`out`, numbered when another design has that file in this run: Fusion allows the same name
+    twice in a folder."""
+    base, ext = os.path.splitext(out)
+    n = 1
+    while done.get(file_key(out), file_id) != file_id:
+        n += 1
+        out = "%s (%d)%s" % (base, n, ext)
+    done[file_key(out)] = file_id
+    return out
+
+
+def work_folder(base):
+    """A new folder for the working files: one that is there already may be the person's own."""
+    n = 1
+    while True:
+        work = base + (".fusion" if n == 1 else ".fusion-%d" % n)
+        try:
+            os.makedirs(work)
+            return work
+        except FileExistsError:
+            n += 1
+
+
 def convert(app, doc, out, cli, modern, progress, done, status, history=True, title=None):
-    """Convert one document (its linked designs first) to `out`; returns the report lines."""
+    """Convert one document (its linked designs first) to `out`; returns the report lines.
+    `done`: file -> id of the Fusion design it is of, for the files of this run."""
     import extract
     import build
     if app.activeDocument != doc:
         doc.activate()
     design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
     folder, ext = os.path.dirname(out), os.path.splitext(out)[1]
+    notes = []
     # Linked designs become SolidCraft designs next to this one, linked the same way.
     for occ in design.rootComponent.allOccurrences:
         if occ.isReferencedComponent and occ.documentReference:
             name = occ.documentReference.dataFile.name
             target = os.path.join(folder, build.file_name(name) + ext)
-            if name in done or os.path.exists(target):
+            key, file_id = file_key(target), occ.documentReference.dataFile.id
+            fresh = key not in done
+            if fresh:
+                done[key] = file_id
+                if os.path.exists(target):
+                    done["old", key] = True
+            if done[key] != file_id:
+                notes.append("linked design %s: %s is of another design with that name, so the wrong one is linked" % (name, os.path.basename(target)))
+            elif ("old", key) in done:
+                notes.append("linked design %s: linked to the %s that was already there, which may be older than Fusion's" % (name, os.path.basename(target)))
+            if not fresh or ("old", key) in done:
                 continue
-            done.add(name)
             sub, was_open = open_document(app, occ.documentReference.dataFile)
             try:
                 convert_any(app, sub, target, cli, modern, progress, done, status)
@@ -250,12 +300,14 @@ def convert(app, doc, out, cli, modern, progress, done, status, history=True, ti
             raise Cancelled()
 
     data = extract.read_design(design, doc.name, on_step=on_step, history=history)
+    data["notes"] = data.get("notes", []) + list(dict.fromkeys(notes))
+    for m in data["notes"]:
+        status.line("note", m)
     for st in data["steps"]:
         if st.get("error"):
             status.line("note", "%s: couldn't read it (%s)" % (st["name"], st["error"]))
     # What Fusion says and its own results of single steps are only needed while building.
-    work = os.path.splitext(out)[0] + ".fusion"
-    os.makedirs(work, exist_ok=True)
+    work = work_folder(os.path.splitext(out)[0])
     with open(os.path.join(work, "design.json"), "w", encoding="utf-8") as f:
         json.dump(data, f)
     progress.message = "%s: building in SolidCraft…" % title
@@ -273,10 +325,12 @@ def convert(app, doc, out, cli, modern, progress, done, status, history=True, ti
             if progress.wasCancelled:
                 raise Cancelled()
 
-    report = build.build(data, out, cli, exporter=Exporter(design, work, final=not history), tick=tick, event=status.line)
+    try:
+        report = build.build(data, out, cli, exporter=Exporter(design, work, final=not history), tick=tick, event=status.line)
+    finally:
+        if modern and not settings().get("keep_working_files"):
+            shutil.rmtree(work, ignore_errors=True)
     status.show(value=1, max=1, kept=max(len(status.seen) - status.fusion, 0))
-    if modern and not settings().get("keep_working_files"):
-        shutil.rmtree(work, ignore_errors=True)
     return report
 
 
@@ -310,11 +364,10 @@ def start_one(app, out=None):
     if design is None:
         ui.messageBox("Open a design first.")
         return
-    cli = find_cli(ui)
+    cli, modern = find_cli(ui)
     if not cli:
         return
     import build
-    version, modern = build.probe(cli)
     ext = ".sc" if modern else ".solidcraft"
     if out is None:
         dlg = ui.createFileDialog()
@@ -343,7 +396,11 @@ def run_one(app, job):
     progress.isCancelButtonShown = True
     progress.show("Export to SolidCraft", "Starting…", 0, 1, 0)
     try:
-        report, how = convert_any(app, doc, job["out"], job["cli"], job["modern"], progress, set(), status)
+        done = {file_key(job["out"]): doc.dataFile.id if doc.dataFile else None}
+    except Exception:  # never saved
+        done = {file_key(job["out"]): None}
+    try:
+        report, how = convert_any(app, doc, job["out"], job["cli"], job["modern"], progress, done, status)
     finally:
         progress.hide()
     out = job["out"]
@@ -408,7 +465,7 @@ def run_all(app, job):
         return head
 
     try:
-        todo = []
+        todo, done = [], {}
         for i in range(app.data.dataProjects.count):
             p = app.data.dataProjects.item(i)
             if job["project"] in (None, p.name):
@@ -420,7 +477,7 @@ def run_all(app, job):
                 break
             label = "/".join((project,) + path + (f.name,))
             folder = os.path.join(root, *[build.file_name(x) for x in (project,) + path])
-            out = os.path.join(folder, build.file_name(f.name) + ext)
+            out = own_path(os.path.join(folder, build.file_name(f.name) + ext), f.id, done)
             if job["skip"] and os.path.exists(out):
                 counts["skipped"] += 1
                 lines.append("skipped (already exported): " + label)
@@ -431,7 +488,7 @@ def run_all(app, job):
             try:
                 os.makedirs(folder, exist_ok=True)
                 doc, was_open = open_document(app, f)
-                report, how = convert_any(app, doc, out, cli, job["modern"], progress, set(), status, title=title)
+                report, how = convert_any(app, doc, out, cli, job["modern"], progress, done, status, title=title)
                 missed = archive(doc, os.path.splitext(out)[0]) if job["archive"] else []
                 counts[how] += 1
                 lines.append("%s: %s | %s | %s%s" % (how, label, report[2], report[3],
@@ -499,7 +556,7 @@ class AllExecuteHandler(adsk.core.CommandEventHandler):
         try:
             inputs = adsk.core.CommandEventArgs.cast(args).command.commandInputs
             project = inputs.itemById("project").selectedItem.name
-            cli = find_cli(ui)
+            cli, modern = find_cli(ui)
             if not cli:
                 return
             dlg = ui.createFolderDialog()
@@ -511,8 +568,7 @@ class AllExecuteHandler(adsk.core.CommandEventHandler):
                 return
             s["all_folder"] = dlg.folder
             save_settings(s)
-            import build
-            _jobs.append({"kind": "all", "folder": dlg.folder, "cli": cli, "modern": build.probe(cli)[1],
+            _jobs.append({"kind": "all", "folder": dlg.folder, "cli": cli, "modern": modern,
                           "project": None if project == ALL_PROJECTS else project,
                           "skip": inputs.itemById("skip").value, "archive": inputs.itemById("archive").value})
             app.fireCustomEvent(EVENT_ID, "")

@@ -944,6 +944,12 @@ def extract(design, start=0, stop=None, sketches=None, rollback=True, on_step=No
                         step["placements_after"] = placements(design)
             except Exception:
                 step["error"] = traceback.format_exc().strip().splitlines()[-1]
+                try:  # what the step did is still known, so its result can come from Fusion
+                    if rollback:
+                        item.rollTo(False)
+                        step["after"] = bodies_now(design)
+                except Exception:
+                    pass
             steps.append(step)
     finally:
         if marker >= tl.count:
@@ -984,13 +990,12 @@ def components(design):
              "visible": occ.isVisible}
         if occ.isReferencedComponent:
             d["linked"] = occ.documentReference.dataFile.name if occ.documentReference else occ.component.name
-        else:
-            p = occ.assemblyContext
-            while p is not None:
-                if p.isReferencedComponent:
-                    d["inside_linked"] = True
-                    break
-                p = p.assemblyContext
+        p = occ.assemblyContext
+        while p is not None:
+            if p.isReferencedComponent:
+                d["inside_linked"] = True
+                break
+            p = p.assemblyContext
         out.append(d)
     return out
 
@@ -1028,12 +1033,12 @@ def export_step(design, index, components, folder):
     try:
         if tl is not None:
             tl.item(index).rollTo(False)
-        for name in components:
+        for n, name in enumerate(components):
             comp = design.rootComponent if name == design.rootComponent.name else design.allComponents.itemByName(name)
             if comp is None:
                 continue
-            path = os.path.join(folder, "fusion-%s-%s.step" % ("now" if index is None else "step%d" % index,
-                                                               "".join(ch if ch.isalnum() else "_" for ch in name)))
+            path = os.path.join(folder, "fusion-%s-%d-%s.step" % ("now" if index is None else "step%d" % index, n,
+                                                                  "".join(ch if ch.isalnum() else "_" for ch in name)))
             em = design.exportManager
             # STEP export leaves hidden bodies out: show them for the export only.
             hidden = [b for b in comp.bRepBodies if not b.isLightBulbOn]
@@ -1048,15 +1053,20 @@ def export_step(design, index, components, folder):
                 # A body can also be hidden in one placement of its component only.
                 for o in design.rootComponent.allOccurrencesByComponent(comp):
                     hidden += [b for b in o.bRepBodies if not b.isLightBulbOn]
-            for b in hidden:
-                b.isLightBulbOn = True
+            shown = []
             try:
+                for b in hidden:
+                    b.isLightBulbOn = True
+                    shown.append(b)
                 em.execute(em.createSTEPExportOptions(path, comp))
                 # Some bodies stay invisible with every light bulb on; STEP export skips them.
                 unseen = [b for b in comp.bRepBodies if not b.isVisible]
             finally:
-                for b in hidden:
-                    b.isLightBulbOn = False
+                for b in shown:
+                    try:
+                        b.isLightBulbOn = False
+                    except Exception:  # the others are still hidden again
+                        pass
             m = list(occ_transform(design, comp).asArray())
             for i in (3, 7, 11):
                 m[i] *= CM

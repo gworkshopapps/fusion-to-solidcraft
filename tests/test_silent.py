@@ -1,0 +1,264 @@
+"""What must never go wrong without a word: lost or misplaced geometry, overwritten files, a Fusion
+that hangs. Run with: python3 -m unittest discover tests"""
+
+import json
+import math
+import os
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "ExportToSolidCraft"))
+
+import build  # noqa: E402
+import translate  # noqa: E402
+
+I = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+CLI = os.environ.get("SOLIDCRAFT_CLI") or shutil.which("solidcraft-cli")
+
+
+def fusion_stub():
+    """Enough of Fusion's API to import the add-in outside Fusion."""
+    def module(name):
+        m = types.ModuleType(name)
+        m.__getattr__ = lambda k: type(k, (), {"cast": staticmethod(lambda x: x)})
+        sys.modules[name] = m
+        return m
+    if "adsk" not in sys.modules:
+        a = module("adsk")
+        a.core, a.fusion = module("adsk.core"), module("adsk.fusion")
+
+
+fusion_stub()
+import extract  # noqa: E402
+import ExportToSolidCraft as addin  # noqa: E402
+
+
+def design(steps, occurrences=(), **more):
+    return dict({"document": "d", "units": "mm", "parameters": [], "occurrences": list(occurrences), "count": len(steps), "steps": steps}, **more)
+
+
+def sketch(index, name, points, circle=None):
+    flags = {"construction": False, "ref": False, "fixed": False}
+    pts = [{"id": "P%d" % i, "at": p, "fixed": False, "ref": False} for i, p in enumerate(points)]
+    curves = [dict(flags, id="C%d" % i, kind="line", a="P%d" % i, b="P%d" % ((i + 1) % len(points))) for i in range(len(points))]
+    if circle:
+        pts, curves = [{"id": "P0", "at": circle[:2], "fixed": False, "ref": False}], [dict(flags, id="C0", kind="circle", center="P0", r=circle[2])]
+    return {"index": index, "name": name, "type": "Sketch", "sketch": {
+        "name": name, "uid": name, "component": "c", "frame": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]},
+        "points": pts, "curves": curves, "constraints": [], "dimensions": []}}
+
+
+def extrude(index, sk, curves, point, operation, after):
+    return {"index": index, "name": "Extrude%d" % index, "type": "ExtrudeFeature", "component": "c", "after": after, "feature": {
+        "operation": operation, "one": {"type": "DistanceExtentDefinition", "expr": "5 mm"}, "bodies": ["c/plate"],
+        "profiles": [{"sketch": sk, "loops": [{"outer": True, "curves": curves}], "point": point}]}}
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.d = os.path.realpath(self.dir.name)
+
+    def test_two_designs_with_one_name(self):
+        done, out = {}, os.path.join(self.d, "Part.sc")
+        self.assertEqual(addin.own_path(out, "a", done), out)
+        self.assertEqual(addin.own_path(out, "a", done), out)
+        self.assertEqual(addin.own_path(os.path.join(self.d, "part.sc"), "b", done), os.path.join(self.d, "part (2).sc"))
+        self.assertEqual(addin.own_path(out, "c", done), os.path.join(self.d, "Part (3).sc"))
+
+    def test_a_linked_file_that_may_be_the_wrong_one(self):
+        """Used as before, but the report says so."""
+        def linked(name, i):
+            o = mock.Mock(isReferencedComponent=True)
+            o.documentReference.dataFile.name, o.documentReference.dataFile.id = name, i
+            return o
+        with open(os.path.join(self.d, "Old.sc"), "w"):
+            pass
+        doc, seen = mock.Mock(), []
+        d = doc.products.itemByProductType()
+        d.timeline.count = 1
+        d.rootComponent.allOccurrences = [linked("New", "1"), linked("New", "1"), linked("New", "2"), linked("Old", "3"), linked("Old", "3")]
+        with mock.patch.object(addin, "open_document", return_value=(mock.Mock(), True)), mock.patch.object(addin, "convert_any") as sub, \
+                mock.patch.object(extract, "read_design", return_value={"steps": []}), mock.patch.object(addin, "settings", return_value={}), \
+                mock.patch.object(build, "build", side_effect=lambda data, *a, **k: seen.extend(data["notes"])):
+            addin.convert(mock.Mock(), doc, os.path.join(self.d, "Main.sc"), "cli", True, mock.Mock(), {}, mock.Mock(), title="t")
+        self.assertEqual(sub.call_count, 1)
+        self.assertEqual([n.split(":")[0] for n in seen], ["linked design New", "linked design Old"])
+        self.assertEqual(sorted(os.listdir(self.d)), ["Old.sc"])  # the working files are gone
+
+    def test_a_folder_that_is_there_is_left_alone(self):
+        base = os.path.join(self.d, "Box")
+        os.makedirs(base + ".fusion")
+        self.assertEqual(addin.work_folder(base), base + ".fusion-2")
+
+    def test_wrong_program_as_cli(self):
+        """Never answers, or isn't solidcraft-cli: refused, and not remembered."""
+        if os.name == "nt":
+            self.skipTest("needs a shell script")
+        silent, echo = os.path.join(self.d, "silent"), os.path.join(self.d, "echo")
+        for path, text in ((silent, "exec sleep 30"), (echo, "exec cat")):
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n%s\n" % text)
+            os.chmod(path, 0o755)
+        with mock.patch.object(build, "START_SECONDS", 1):
+            for path in (silent, echo):
+                self.assertRaises(Exception, build.probe, path)
+            ui = mock.Mock()
+            ui.createFileDialog().filename = silent
+            ui.createFileDialog().showOpen.return_value = "ok"
+            with mock.patch.object(addin, "settings", return_value={"cli": echo}), mock.patch.object(addin, "save_settings") as save, \
+                    mock.patch.object(addin.shutil, "which", return_value=None), mock.patch.object(addin.os.path, "isfile", lambda p: p == echo), \
+                    mock.patch.object(addin.adsk.core, "DialogResults", mock.Mock(DialogOK="ok"), create=True):
+                self.assertEqual(addin.find_cli(ui), (None, False))
+            save.assert_not_called()
+
+    def exporter(self, names):
+        """extract.export_step with Fusion's own part played by files that hold the component's name."""
+        class Component:
+            def __init__(self, name, bodies=()):
+                self.name, self.bRepBodies = name, list(bodies)
+        comps = {n: Component(n) for n in names}
+        d = mock.Mock()
+        d.allComponents.itemByName = comps.get
+        d.rootComponent.allOccurrencesByComponent = lambda c: []
+        d.exportManager.createSTEPExportOptions = lambda path, comp: (path, comp.name)
+
+        def execute(options):
+            with open(options[0], "w") as f:
+                f.write(options[1])
+        d.exportManager.execute = execute
+        return d, comps
+
+    def test_similar_component_names_get_their_own_file(self):
+        names = ["Side-1", "Side 1", "Side_1"]
+        d, _ = self.exporter(names)
+        with mock.patch.object(extract, "occ_transform", return_value=mock.Mock(asArray=lambda: list(I))):
+            for f in extract.export_step(d, None, names, self.d):
+                with open(f["path"]) as g:
+                    self.assertEqual(g.read(), f["component"])
+
+    def test_hidden_bodies_are_hidden_again(self):
+        """Also when Fusion refuses to show one of them."""
+        class Body:
+            isVisible, on, refuses = True, False, False
+            isLightBulbOn = property(lambda self: self.on)
+
+            @isLightBulbOn.setter
+            def isLightBulbOn(self, v):
+                if self.refuses:
+                    raise RuntimeError("no")
+                self.on = v
+        d, comps = self.exporter(["A"])
+        comps["A"].bRepBodies = bodies = [Body(), Body()]
+        bodies[1].refuses = True
+        self.assertRaises(RuntimeError, extract.export_step, d, None, ["A"], self.d)
+        self.assertEqual([b.on for b in bodies], [False, False])
+
+
+class Commands(unittest.TestCase):
+    def test_each_placement_of_a_linked_design(self):
+        occ = [{"component": "Bolt", "occurrence": "Bolt:%d" % i, "linked": "Bolt", "matrix": I[:3] + [x] + I[4:]} for i, x in enumerate((0, 5, 7))]
+        occ.append(dict(occ[0], component="Nut", linked="Nut", inside_linked=True))  # comes with the design it is in
+        steps = [{"index": i, "name": "Bolt:%d" % i, "type": "Occurrence", "component": "Bolt", "linked": "Bolt", "after": {}} for i in (0, 1)]
+        got = [(c["params"]["name"], c["params"]["translate"][0]) for c in translate.Translator(design(steps, occ)).run()
+               if c["command"] == "component.insert_design"]
+        self.assertEqual(got, [("Bolt", "0 mm"), ("Bolt", "50 mm"), ("Bolt", "70 mm")])
+
+    def test_a_thread_that_changes_nothing_costs_no_history(self):
+        after = {"c/rod": {"volume": 100.0, "center": [0, 0, 0]}}
+        t = translate.Translator(design([{"index": 0, "name": "E", "type": "Geometry", "after": after},
+                                         {"index": 1, "name": "Thread1", "type": "ThreadFeature", "feature": {"bodies": ["c/rod"]}, "after": after}]))
+        self.assertEqual([c["params"]["bodies"] for c in t.run() if c["command"] == "fusion.fallback"], [["c/rod"], []])
+        self.assertIn("left out", t.notes[-1][1])
+
+
+@unittest.skipUnless(CLI, "needs solidcraft-cli")
+class Geometry(unittest.TestCase):
+    W, H, R = 300, 200, 2.5
+    AT = (100, 60)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.d = os.path.realpath(cls.dir.name)
+        s = build.Session(CLI, cls.d)
+        try:
+            if not s.modern:
+                raise unittest.SkipTest("needs file.export_step")
+            cls.step = os.path.join(cls.d, "holed.step")
+            for c, p in (("sketch.create", {"plane": "XY", "name": "S"}),
+                         ("sketch.line", {"points": [[0, 0], [cls.W, 0], [cls.W, cls.H], [0, cls.H]], "closed": True}),
+                         ("sketch.circle.center", {"center": cls.AT, "radius": cls.R, "id": "H"}), ("sketch.finish", {}),
+                         ("solid.extrude", {"sketch": "S", "profiles": [{"point": [200, 150]}], "distance": "5 mm", "operation": "new", "name": "E"})):
+                ok, r = s.execute(c, p)
+                assert ok, r
+            s.execute("body.rename", {"body": list(s.bodies())[0], "name": "plate"})
+            assert s.execute("file.export_step", {"path": cls.step})[0]
+        finally:
+            s.close()
+        v, h = cls.W * cls.H * 5.0, math.pi * cls.R ** 2 * 5
+        cls.full = {"c/plate": {"volume": v, "center": [cls.W / 2, cls.H / 2, 2.5]}}
+        cls.holed = {"c/plate": {"volume": v - h, "center": [(cls.W / 2 * v - cls.AT[0] * h) / (v - h), (cls.H / 2 * v - cls.AT[1] * h) / (v - h), 2.5]}}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def run_build(self, *steps, **more):
+        """(report, the steps Fusion was asked for, the saved bodies' volumes)"""
+        asked, out = [], os.path.join(self.d, "out.sc")
+
+        class Exporter:
+            def export(self, index, components):
+                asked.append(index)
+                return [{"component": c, "path": Geometry.step, "matrix": I} for c in components]
+        plate = [dict(sketch(0, "S0", [[0, 0], [self.W, 0], [self.W, self.H], [0, self.H]]), after={}),
+                 extrude(1, "S0", ["C0", "C1", "C2", "C3"], [200, 150], "new", self.full)]
+        text = "\n".join(build.build(design(plate + list(steps), **more), out, CLI, exporter=Exporter()))
+        s = build.Session(CLI, self.d)
+        try:
+            s.execute("doc.open", {"path": out})
+            return text, asked, {k: b["volume_mm3"] for k, b in s.bodies().items()}
+        finally:
+            s.close()
+
+    def test_small_hole_in_a_large_plate(self):
+        """Less than 0.2 % of the body, and SolidCraft has no command for it."""
+        text, asked, bodies = self.run_build({"index": 2, "name": "Hole1", "type": "HoleFeature", "component": "c",
+                                              "feature": {"bodies": ["c/plate"]}, "after": self.holed})
+        self.assertEqual(asked, [2], text)
+        self.assertAlmostEqual(list(bodies.values())[0], self.holed["c/plate"]["volume"], places=2)
+
+    def test_small_cut(self):
+        """Built where Fusion has it: kept. Built elsewhere, or refused: Fusion's result."""
+        for x, y, r, curves, want in ((100, 60, 2.5, ["C0"], []), (100, 66, 2.5, ["C0"], [3]), (100, 60, 2.2, ["C0"], [3]), (100, 60, 2.5, ["C9"], [3])):
+            cut = extrude(3, "S2", curves, [x, y] if curves == ["C0"] else None, "cut", self.holed)
+            text, asked, _ = self.run_build(dict(sketch(2, "S2", [], (x, y, r)), after=self.full), cut)
+            self.assertEqual(asked, want, text)
+            self.assertIn("all match Fusion", text)
+
+    def test_unreadable_last_step_is_not_called_a_match(self):
+        text, _, _ = self.run_build({"index": 2, "name": "E9", "type": "ExtrudeFeature", "error": "RuntimeError: x"})
+        self.assertNotIn("all match Fusion", text)
+
+    def test_a_design_that_could_not_be_saved(self):
+        with mock.patch.object(build.Session, "save", return_value=(False, "disk full")):
+            self.assertRaisesRegex(RuntimeError, "disk full", self.run_build)
+
+    def test_linked_design_twice(self):
+        self.run_build()
+        shutil.copy(os.path.join(self.d, "out.sc"), os.path.join(self.d, "Plate.sc"))
+        occ = [{"component": "Plate", "occurrence": "Plate:%d" % i, "linked": "Plate", "matrix": I[:3] + [x] + I[4:]} for i, x in enumerate((0, 50))]
+        text = "\n".join(build.build(design([{"index": i, "name": "Plate:%d" % i, "type": "Occurrence", "component": "Plate", "linked": "Plate",
+                                              "after": {}} for i in (0, 1)], occ), os.path.join(self.d, "both.sc"), CLI))
+        self.assertIn(" 0 failed", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
