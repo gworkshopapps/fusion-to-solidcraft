@@ -398,7 +398,9 @@ def drifted(s, after):
         if old:
             step = abs(fv - old[2])
             size = fv ** (1 / 3) + math.hypot(*fc)
-            if abs(r[0] - old[0]) > 0.05 * step + 1e-5 * fv or dist(r[1], old[1]) > (0.1 + 0.05 * 0.01 * size) * step + 1e-6 * fv * size:
+            # SolidCraft's centre of a freeform body is off by some millionths of its length.
+            long = math.dist(*v["bbox"]) if v.get("bbox") else size
+            if abs(r[0] - old[0]) > 0.05 * step + 1e-5 * fv or dist(r[1], old[1]) > (0.1 + 0.05 * 0.01 * size) * step + 3e-6 * fv * max(size, long):
                 out.append(k)
     s.residuals = now
     return out

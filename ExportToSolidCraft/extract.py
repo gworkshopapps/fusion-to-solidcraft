@@ -1006,6 +1006,8 @@ def read_design(design, name, on_step=None, history=True):
 
 
 def parameters(design):
+    if design.designType == adsk.fusion.DesignTypes.DirectDesignType:
+        return []  # asking for them raises: a design without history has none
     read_model_parameters(design)
     return [{"name": p.name, "expression": expand(p.expression, _model), "unit": p.unit, "comment": p.comment}
             for p in design.userParameters]

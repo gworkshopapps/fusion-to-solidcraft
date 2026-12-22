@@ -186,6 +186,33 @@ class Files(unittest.TestCase):
             raise KeyError
         self.assertEqual((tl.markerPosition, [g.isCollapsed for g in groups]), (2, [True, False]))
 
+    def test_a_design_without_history_has_no_parameters(self):
+        """Fusion raises when asked for them."""
+        class Direct:
+            designType = "direct"
+
+            @property
+            def userParameters(self):
+                raise RuntimeError("3 : this is not a parametric design")
+        kinds = mock.Mock(DirectDesignType="direct")
+        with mock.patch.object(extract.adsk.fusion, "DesignTypes", kinds, create=True):
+            self.assertEqual(extract.parameters(Direct()), [])
+
+    def test_drift_on_a_freeform_body(self):
+        """Numbers of a real guitar shaped plate: noise in SolidCraft's centre is no difference,
+        a hole that is missing or in the wrong place is."""
+        box = [[-125.15, -79.93, 0], [125.15, 80.01, 6]]
+
+        def flagged(volume, centre, sc_volume, sc_centre, before=181015.87):
+            s = mock.Mock(residuals={"g": (-0.2372, [0, 0, 0], before)})
+            s.bodies.return_value = {"g": {"volume_mm3": sc_volume, "center_of_mass": sc_centre}}
+            return build.drifted(s, {"g": {"volume": volume, "center": centre, "bbox": box}})
+        c = [-0.000745, 2.505455, 2.992186]
+        self.assertEqual(flagged(180463.39, c, 180463.21, [c[0] + 7.8e-4, c[1], c[2]]), [])
+        self.assertEqual(flagged(180463.39, c, 180505.8, c, 180505.8), ["g"])  # 42 mm3 hole missing
+        moved = 42.41 * 20 / 180463.39  # the same hole, 20 mm off
+        self.assertEqual(flagged(180463.39, c, 180463.15, [c[0] + moved, c[1], c[2]], 180505.8), ["g"])
+
 
 class Commands(unittest.TestCase):
     def test_each_placement_of_a_linked_design(self):
