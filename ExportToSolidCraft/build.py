@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 import translate
 
@@ -21,11 +22,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CLI = os.environ.get("SOLIDCRAFT_CLI") or shutil.which("solidcraft-cli") or "solidcraft-cli"
 HOLDER = "From Fusion (no history)"
 START_SECONDS = 60
+ANSWER_SECONDS = 600  # one command that takes longer than this is taken for a hang
 REGIONS_FIRST = os.environ.get("F2S_REGIONS", "first") == "first"
 
 
 class Session:
-    def __init__(self, cli, folder):
+    def __init__(self, cli, folder, idle=None):
+        """`idle()` is called ten times a second while SolidCraft works. What it raises (a cancel)
+        stops SolidCraft."""
+        self.idle = idle
         self.p = subprocess.Popen([cli, "mcp", "--headless", "--allow-path", folder], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -35,17 +40,14 @@ class Session:
         # of it: SolidCraft's volume of some freeform faces is off. Later steps compare changes.
         self.offsets = {}
         self.residuals = {}  # body -> how far SolidCraft was from Fusion after the last checked step (see drifted)
-        # Another program picked as solidcraft-cli may never answer, and Fusion waits for this.
-        timer = threading.Timer(START_SECONDS, self.p.kill)
-        timer.start()
+        self.limit = START_SECONDS  # another program picked as solidcraft-cli may never answer
         try:
             self.start()
         except Exception:
             self.p.kill()
             self.close()
             raise
-        finally:
-            timer.cancel()
+        self.limit = ANSWER_SECONDS
 
     def start(self):
         info = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fusion2solidcraft", "version": "1"}})
@@ -61,18 +63,47 @@ class Session:
         self.p.stdin.write(json.dumps(m) + "\n")
         self.p.stdin.flush()
 
-    def rpc(self, method, params):
+    def rpc(self, method, params, since=None):
+        """SolidCraft's answer. Writing and reading block for as long as SolidCraft hangs, so a
+        thread does both, and Fusion stays alive meanwhile."""
         self.n += 1
-        self.send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
-        while True:
-            line = self.p.stdout.readline()
-            if not line:
-                raise RuntimeError("SolidCraft stopped")
-            m = json.loads(line)
-            if m.get("id") == self.n:
-                return m
+        got = []
+
+        def ask():
+            try:
+                self.send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+                while True:
+                    line = self.p.stdout.readline()
+                    if not line:
+                        raise RuntimeError("SolidCraft stopped")
+                    m = json.loads(line)
+                    if m.get("id") == self.n:
+                        return got.append(m)
+            except Exception as e:
+                got.append(e)
+        since = since or time.monotonic()
+        t = threading.Thread(target=ask, daemon=True)
+        t.start()
+        try:
+            while True:
+                t.join(0.1)
+                if not t.is_alive():
+                    break
+                if self.idle:
+                    self.idle()
+                if time.monotonic() - since > self.limit:
+                    raise RuntimeError("SolidCraft gave no answer for %g seconds (%s)" % (
+                        self.limit, params.get("arguments", {}).get("id") or params.get("name") or method))
+        except BaseException:
+            self.p.kill()
+            t.join(5)
+            raise
+        if isinstance(got[0], Exception):
+            raise got[0]
+        return got[0]
 
     def tool(self, name, args):
+        since = time.monotonic()
         res = self.rpc("tools/call", {"name": name, "arguments": args}).get("result", {})
         text = "".join(c.get("text", "") for c in res.get("content", []))
         try:
@@ -81,7 +112,7 @@ class Session:
             body = text
         while isinstance(body, str) and body.startswith("still running:") and "pending" in self.tools:
             # A long step is not cancelled when its call returns early: wait for its result.
-            res = self.rpc("tools/call", {"name": "pending", "arguments": {}}).get("result", {})
+            res = self.rpc("tools/call", {"name": "pending", "arguments": {}}, since).get("result", {})
             text = "".join(c.get("text", "") for c in res.get("content", []))
             try:
                 body = json.loads(text)
@@ -140,11 +171,11 @@ class Session:
             self.p.stdin.close()
         except OSError:  # it is gone already
             pass
-        self.p.stdout.close()
         try:
             self.p.wait(timeout=30)
         except subprocess.TimeoutExpired:
             self.p.kill()
+        self.p.stdout.close()
 
 
 def file_name(name):
@@ -551,9 +582,10 @@ class Watched(list):
             self.event(self.kind, m)
 
 
-def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick=None, event=None):
+def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick=None, event=None, idle=None):
     """`tick(i, n, step_name)` is called before each command, `event(kind, line)` for each step
-    brought in as Fusion's result ("fusion") and each failure ("failed")."""
+    brought in as Fusion's result ("fusion") and each failure ("failed"), `idle()` often while
+    SolidCraft works: it may raise to cancel."""
     t = translate.Translator(data)
     commands, notes = t.run(), t.notes
     skip = t.linked_components()
@@ -566,7 +598,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
             if not os.path.exists(c["params"]["path"]):
                 notes.append((c["step"], "linked design %s not converted yet: convert it first" % p["linked"]))
     steps = {st["index"]: st for st in data["steps"]}
-    s = Session(cli, os.path.dirname(os.path.abspath(out)))
+    s = Session(cli, os.path.dirname(os.path.abspath(out)), idle)
     log, dropped = [], []
     failed, replaced = Watched("failed", event), Watched("fusion", event)
     checked = set()

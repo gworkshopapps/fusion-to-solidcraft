@@ -316,6 +316,11 @@ def convert(app, doc, out, cli, modern, progress, done, status, history=True, ti
         progress.message = "%s: building in SolidCraft…" % title
         status.show(phase="Building in SolidCraft…")
 
+        def idle():
+            adsk.doEvents()
+            if progress.wasCancelled:
+                raise Cancelled()
+
         def tick(i, n, name):
             if name:
                 status.seen.add(name)
@@ -329,7 +334,7 @@ def convert(app, doc, out, cli, modern, progress, done, status, history=True, ti
                     raise Cancelled()
 
         try:
-            report = build.build(data, out, cli, exporter=Exporter(design, work, final=not history), tick=tick, event=status.line)
+            report = build.build(data, out, cli, exporter=Exporter(design, work, final=not history), tick=tick, event=status.line, idle=idle)
         finally:
             if modern and not settings().get("keep_working_files"):
                 shutil.rmtree(work, ignore_errors=True)

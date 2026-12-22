@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -117,6 +118,63 @@ class Files(unittest.TestCase):
                     mock.patch.object(addin.adsk.core, "DialogResults", mock.Mock(DialogOK="ok"), create=True):
                 self.assertEqual(addin.find_cli(ui), (None, False))
             save.assert_not_called()
+
+    def hanging(self, mode):
+        """A solidcraft-cli that starts well and then hangs."""
+        path = os.path.join(self.d, mode)
+        with open(path, "w") as f:
+            f.write("#!%s\n" % sys.executable + """import json, sys, time
+mode = %r
+for line in iter(sys.stdin.readline, ""):
+    m = json.loads(line)
+    if "id" not in m:
+        if mode == "deaf":
+            continue
+    elif m["method"] == "initialize":
+        r = {}
+    elif m["method"] == "tools/list":
+        r = {"tools": [{"name": n} for n in ("call_command", "pending")]}
+        if mode == "deaf":
+            print(json.dumps({"id": m["id"], "result": r}), flush=True)
+            time.sleep(60)
+    elif mode == "pending":
+        r = {"isError": True, "content": [{"text": "still running: x"}]}
+        time.sleep(0.05)
+    else:
+        time.sleep(60)
+    if "id" in m:
+        print(json.dumps({"id": m["id"], "result": r}), flush=True)
+""" % mode)
+        os.chmod(path, 0o755)
+        return path
+
+    @unittest.skipIf(os.name == "nt", "a script stands in for solidcraft-cli")
+    def test_solidcraft_hangs_in_the_middle(self):
+        """It is stopped after a while, also when it says it is still running for ever, or no
+        longer reads what it is sent."""
+        for mode, params in (("silent", {}), ("pending", {}), ("deaf", {"points": "x" * 1000000})):
+            with self.subTest(mode), mock.patch.object(build, "ANSWER_SECONDS", 1):
+                s, t = build.Session(self.hanging(mode), self.d), time.monotonic()
+                with self.assertRaisesRegex(RuntimeError, "no answer for 1 seconds"):
+                    s.execute("solid.fillet", params)
+                s.close()
+                self.assertLess(time.monotonic() - t, 5)
+                self.assertIsNotNone(s.p.poll())
+
+    @unittest.skipIf(os.name == "nt", "a script stands in for solidcraft-cli")
+    def test_cancel_while_solidcraft_hangs(self):
+        calls = []
+
+        def idle():
+            calls.append(1)
+            if len(calls) > 5:
+                raise addin.Cancelled()
+        s, t = build.Session(self.hanging("silent"), self.d), time.monotonic()
+        s.idle = idle
+        self.assertRaises(addin.Cancelled, s.execute, "solid.fillet", {})
+        s.close()
+        self.assertLess(time.monotonic() - t, 5)
+        self.assertIsNotNone(s.p.poll())
 
     def exporter(self, names):
         """extract.export_step with Fusion's own part played by files that hold the component's name."""
