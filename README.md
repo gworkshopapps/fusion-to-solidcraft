@@ -40,6 +40,13 @@ More detail: [docs/how-it-works.md](docs/how-it-works.md).
    `ExportToSolidCraft` folder. Select it, click **Run**, and tick **Run on Startup** if you want
    it every time.
 
+### Update
+
+The add-in doesn't look for new versions itself. To update, download the new zip from the
+[latest release](https://github.com/gworkshopapps/fusion-to-solidcraft/releases/latest), replace your
+`ExportToSolidCraft` folder with the one in it, and restart Fusion. The version you have is shown in
+Fusion's Add-Ins list.
+
 ## Use
 
 1. Open a design.
@@ -104,7 +111,20 @@ features, sweeps along closed paths, delete face, base features, and sheet metal
 
 **Not carried over:** mesh bodies. The report names each one.
 
+## Known limits
+
+**After every export, check the number of parts and the sizes in SolidCraft.**
+
+- **Windows:** we have not tested the add-in on Windows ourselves. If something doesn't work there,
+  please [tell us](https://github.com/gworkshopapps/fusion-to-solidcraft/issues).
+- **What the check can miss:** it compares the volume and centre of mass of each body, not every
+  face. A final body counts as a match when its volume is within 0.2 % of Fusion's.
+- **Time limit:** when SolidCraft needs more than 10 minutes for a single command, the add-in stops
+  it and exports the design as geometry only. The report says so.
+
 ## Results
+
+These were measured with earlier versions of the add-in.
 
 - 65-step furniture design: all 65 steps keep their history, and every body matches Fusion at
   every step.
