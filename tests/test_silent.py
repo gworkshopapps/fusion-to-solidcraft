@@ -470,13 +470,46 @@ class Geometry(unittest.TestCase):
         with mock.patch.object(build.Session, "save", return_value=(False, "disk full")):
             self.assertRaisesRegex(RuntimeError, "disk full", self.run_build)
 
-    def test_linked_design_twice(self):
+    def linked(self, matrices, exporter=None, name="both.sc", make=True):
+        """A design with its own plate and one placement of a linked one per matrix: (report, bodies of the saved file)."""
         self.run_build()
-        shutil.copy(os.path.join(self.d, "out.sc"), os.path.join(self.d, "Plate.sc"))
-        occ = [{"component": "Plate", "occurrence": "Plate:%d" % i, "linked": "Plate", "matrix": I[:3] + [x] + I[4:]} for i, x in enumerate((0, 50))]
-        text = "\n".join(build.build(design([{"index": i, "name": "Plate:%d" % i, "type": "Occurrence", "component": "Plate", "linked": "Plate",
-                                              "after": {}} for i in (0, 1)], occ), os.path.join(self.d, "both.sc"), CLI))
-        self.assertIn(" 0 failed", text)
+        if os.path.exists(os.path.join(self.d, "Plate.sc")):
+            os.remove(os.path.join(self.d, "Plate.sc"))
+        if make:
+            shutil.copy(os.path.join(self.d, "out.sc"), os.path.join(self.d, "Plate.sc"))
+        occ = [{"component": "Plate", "occurrence": "Plate:%d" % i, "linked": "Plate", "matrix": m} for i, m in enumerate(matrices)]
+        own = [dict(sketch(0, "S0", [[0, 0], [self.W, 0], [self.W, self.H], [0, self.H]]), after={}),
+               extrude(1, "S0", ["C0", "C1", "C2", "C3"], [200, 150], "new", self.full)]
+        after = dict(self.full, **{"Plate/plate": {"volume": 1.0, "center": [0, 0, 0]}})
+        steps = own + [{"index": 2 + i, "name": "Plate:%d" % i, "type": "Occurrence", "component": "Plate", "linked": "Plate", "after": after} for i in range(len(occ))]
+        # and a step after them, so that they are checked
+        n = len(steps)
+        after = dict(after, **{"c/late": {"volume": 500.0, "center": [-15, 5, 2.5]}})
+        steps += [dict(sketch(n, "S9", [[-20, 0], [-10, 0], [-10, 10], [-20, 10]]), after=steps[-1]["after"]),
+                  extrude(n + 1, "S9", ["C0", "C1", "C2", "C3"], [-15, 5], "new", after)]
+        text = "\n".join(build.build(design(steps, occ), os.path.join(self.d, name), CLI, exporter=exporter))
+        s = build.Session(CLI, self.d)
+        try:
+            s.execute("doc.open", {"path": os.path.join(self.d, name)})
+            return text, s.bodies()
+        finally:
+            s.close()
+
+    def test_linked_designs_stay_and_are_in_their_place(self):
+        """One moved, one also turned a quarter about z: beside the design's own bodies, which Fusion checks."""
+        class Exporter:
+            def export(self, index, components):
+                raise AssertionError("nothing to bring in")
+        turned = [0, -1, 0, 100, 1, 0, 0, 0, 0, 0, 1, 7, 0, 0, 0, 1]  # cm
+        text, bodies = self.linked([I[:3] + [50] + I[4:], turned], Exporter())
+        self.assertIn(" 0 failed, 0 optional dropped, 0 steps", text)
+        self.assertIn("all match Fusion", text)
+        centres = sorted([round(x, 3) for x in b["center_of_mass"]] for b in bodies.values())
+        self.assertEqual(centres, [[-15, 5, 2.5], [150, 100, 2.5], [650, 100, 2.5], [900, 150, 72.5]])
+
+    def test_a_missing_linked_design_is_not_called_a_match(self):
+        text, _ = self.linked([I], name="missing.sc", make=False)
+        self.assertNotIn("all match Fusion", text)
 
 
 if __name__ == "__main__":

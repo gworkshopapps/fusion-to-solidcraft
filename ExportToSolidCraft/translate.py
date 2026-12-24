@@ -218,20 +218,20 @@ class Translator:
         i = next((i for i, o in enumerate(self.data["occurrences"]) if o["component"] == s["component"] and self.to_link(i, o)), None)
         if i is None:
             return self.note("%s: not in the finished design, left out" % s["name"])
-        self.insert_link(i, s["name"])
+        self.insert_link(i)
 
     def to_link(self, i, o):
         return o.get("linked") and not o.get("inside_linked") and i not in self.links
 
-    def insert_link(self, i, name):
+    def insert_link(self, i):
         """One placement of a linked design: each has its own."""
         self.links.add(i)
         occ = self.data["occurrences"][i]
         m = occ["matrix"]
-        if abs(m[0] - 1) + abs(m[5] - 1) + abs(m[10] - 1) > 1e-9:
-            self.note("%s: the linked design is turned in Fusion; it is inserted unturned" % name)
+        turned = abs(m[0] - 1) + abs(m[5] - 1) + abs(m[10] - 1) > 1e-9
         self.emit("component.insert_design", {"path": {"linked": occ["linked"]}, "name": occ["component"],
-                                              "translate": ["%.9g mm" % (m[i] * 10) for i in (3, 7, 11)]})
+                                              "translate": ["%.9g mm" % (0 if turned else m[i] * 10) for i in (3, 7, 11)]},
+                  then_move=[round(m[i] * (10 if i % 4 == 3 else 1), 9) for i in range(12)] if turned else None)
 
     def linked_components(self):
         return {o["component"] for o in self.data["occurrences"] if o.get("linked") or o.get("inside_linked")}
@@ -247,7 +247,7 @@ class Translator:
         self.emit("check.end", {})  # build.py: the end state, before components and copies are set up
         for i, o in enumerate(self.data["occurrences"]):  # placements without a step (a pattern's)
             if self.to_link(i, o):
-                self.insert_link(i, o["occurrence"])
+                self.insert_link(i)
         for c in comps:
             bodies = [k for k in final if k.split("/", 1)[0] == c]
             self.emit("component.create", {"name": c, "parent": 0, "activate": False})

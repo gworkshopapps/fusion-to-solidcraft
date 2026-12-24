@@ -40,6 +40,7 @@ class Session:
         # of it: SolidCraft's volume of some freeform faces is off. Later steps compare changes.
         self.offsets = {}
         self.residuals = {}  # body -> how far SolidCraft was from Fusion after the last checked step (see drifted)
+        self.linked = set()  # bodies of linked designs: theirs to check and name, never this design's
         self.limit = START_SECONDS  # another program picked as solidcraft-cli may never answer
         try:
             self.start()
@@ -172,7 +173,7 @@ class Session:
         ok, m = self.tool("measure", {})
         if not ok or not isinstance(m, dict):
             return {}
-        return {b["name"]: b for b in m.get("bodies", [])}
+        return {b["name"]: b for b in m.get("bodies", []) if b["name"] not in self.linked}
 
     def close(self):
         try:
@@ -607,7 +608,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 notes.append((c["step"], "linked design %s not converted yet: convert it first" % p["linked"]))
     steps = {st["index"]: st for st in data["steps"]}
     s = Session(cli, os.path.dirname(os.path.abspath(out)), idle)
-    log, dropped = [], []
+    log, dropped, unlinked = [], [], []
     failed, replaced = Watched("failed", event), Watched("fusion", event)
     checked = set()
     unlike = {}  # body -> the step it could not be made like Fusion's at, too small a difference for the last check
@@ -733,13 +734,19 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
             if not ok:
                 msg = "step %s %s %s: %s" % (step, c["command"], json.dumps(c["params"])[:200], " ".join(str(r).split())[:300])
                 (dropped if c["optional"] else failed).append(msg)
+                if c["command"] == "component.insert_design":
+                    unlinked.append(params["name"])
                 if step is not None and c["command"].startswith("solid."):
                     must.setdefault(step, []).extend(translate.changed(befores[step], steps[step].get("after", {})))
                 continue
+            if c["command"] == "component.insert_design" and isinstance(r, dict):
+                s.linked.update(r.get("created_bodies", []))
             if c.get("then_move") and isinstance(r, dict) and r.get("occurrence") is not None:
                 ok2, r2 = s.execute("occurrence.move", {"occurrence": r["occurrence"], "matrix": c["then_move"], "space": "world"})
                 if not ok2:
-                    failed.append("placing a copy of %s: %s" % (c["params"]["component"], str(r2)[:200]))
+                    failed.append("placing %s: %s" % (c["params"].get("component") or c["params"]["name"], str(r2)[:200]))
+                    if c["command"] == "component.insert_design":
+                        unlinked.append(params["name"])
             if c["command"] == "body.rename":
                 a, b = c["params"]["body"], c["params"]["name"]
                 if step is None:
@@ -769,6 +776,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
         final = {final_names.get(k, k): v for k, v in final.items()}
 
         mismatch = compare(s, final, None, log, skip=skip)
+        mismatch += ["linked design %s is missing or not in its place" % n for n in unlinked]
         mismatch += ["%s is not quite Fusion's since %s" % x for x in unlike.items()]
         mismatch += ["%s can't be checked, SolidCraft measures Fusion's own solid %.0f%% off" % (k, 100 * abs(off[0]) / final[k]["volume"])
                      for k, off in s.offsets.items() if k in final and abs(off[0]) > 0.01 * final[k]["volume"]]
