@@ -138,6 +138,7 @@ class Translator:
             if "error" in s:
                 self.note("%s: not read from Fusion (%s)" % (s["name"], s["error"]))
             t = s.get("type")
+            start, broken = len(self.out), "error" in s
             try:
                 if t == "Sketch":
                     self.sketch(s["sketch"])
@@ -160,6 +161,10 @@ class Translator:
                         handler(s, f, new, gone, after)
             except Exception as e:  # a translator bug is reported, the rest still runs
                 self.note("%s: %s" % (s["name"], e))
+                broken, start = True, len(self.out)
+            if broken and len(self.out) == start and changed(prev, after):
+                self.prev = prev
+                self.fallback(s, [], after)
             prev = after
         self.finish(prev)
         return self.out

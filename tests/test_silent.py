@@ -139,7 +139,8 @@ for line in iter(sys.stdin.readline, ""):
             time.sleep(60)
     elif mode == "pending":
         r = {"isError": True, "content": [{"text": "still running: x"}]}
-        time.sleep(0.05)
+    elif mode == "import" and m["params"]["arguments"]["id"] != "file.insert_step":
+        r = {"content": [{"text": json.dumps({"component": 1})}]}
     else:
         time.sleep(60)
     if "id" in m:
@@ -169,12 +170,69 @@ for line in iter(sys.stdin.readline, ""):
             calls.append(1)
             if len(calls) > 5:
                 raise addin.Cancelled()
-        s, t = build.Session(self.hanging("silent"), self.d), time.monotonic()
-        s.idle = idle
-        self.assertRaises(addin.Cancelled, s.execute, "solid.fillet", {})
-        s.close()
-        self.assertLess(time.monotonic() - t, 5)
-        self.assertIsNotNone(s.p.poll())
+        for mode in ("silent", "pending"):
+            with self.subTest(mode):
+                calls.clear()
+                s, t = build.Session(self.hanging(mode), self.d), time.monotonic()
+                s.idle = idle
+                self.assertRaises(addin.Cancelled, s.execute, "solid.fillet", {})
+                s.close()
+                self.assertLess(time.monotonic() - t, 5)
+                self.assertIsNotNone(s.p.poll())
+
+    @unittest.skipIf(os.name == "nt", "a script stands in for solidcraft-cli")
+    def test_cancel_and_hang_during_an_import(self):
+        """What stopped the import comes through, not the failure of what is tidied up after it."""
+        def cancel():
+            raise addin.Cancelled()
+        for idle, limit, error, text in ((cancel, 60, addin.Cancelled, ""), (None, 0.5, RuntimeError, "no answer for 0.5 seconds .file.insert_step")):
+            s = build.Session(self.hanging("import"), self.d)
+            s.idle, s.limit = idle, limit
+            with self.assertRaisesRegex(error, text):
+                s.insert_step("x.step", "x", I)
+            s.close()
+
+    def test_a_step_file_fusion_could_not_write(self):
+        """Said at once, while SolidCraft's own version of the body is still there."""
+        d, _ = self.exporter(["A"])
+        d.exportManager.execute = lambda options: False
+        with mock.patch.object(extract, "occ_transform", return_value=mock.Mock(asArray=lambda: list(I))):
+            self.assertRaisesRegex(RuntimeError, "STEP", extract.export_step, d, None, ["A"], self.d)
+
+    def run_all(self, files, convert, archive=False):
+        """A project export of `files` {name: id} with Fusion and the conversion played by mocks: (summary, status, archived)."""
+        app, job = mock.Mock(), {"cli": "c", "folder": self.d, "modern": True, "project": None, "skip": True, "archive": archive}
+        app.data.dataProjects.count = 1
+        app.data.dataProjects.item(0).name = "P"
+        app.userInterface.createProgressDialog().wasCancelled = False
+        fs = []
+        for n, i in files.items():
+            fs.append(mock.Mock(id=i))
+            fs[-1].name = n
+        archived = []
+        with mock.patch.object(addin, "Status") as status, mock.patch.object(addin, "designs", return_value=[((), f) for f in fs]), \
+                mock.patch.object(addin, "open_document", side_effect=lambda a, f: (f, True)), mock.patch.object(addin, "convert_any", side_effect=convert), \
+                mock.patch.object(addin, "archive", side_effect=lambda doc, base: archived.append(doc.name) or []):
+            addin.run_all(app, job)
+        with open(os.path.join(self.d, "export-summary.txt"), encoding="utf-8") as f:
+            return f.read(), status().show.call_args[1], archived
+
+    def test_project_design_already_there_as_a_link(self):
+        """Bolt came out with Assembly, which links it: it still gets its line and its copies."""
+        def convert(app, doc, out, cli, modern, progress, done, status, title=None):
+            for name in [doc.name] + (["Bolt"] if doc.name == "Assembly" else []):
+                p = os.path.join(os.path.dirname(out), name + ".sc")
+                done.setdefault(addin.file_key(p), "2" if name == "Bolt" else "1")
+                open(p, "w").close()
+            return ["", "", "0 failed", "all match"], "with history"
+        text, _, archived = self.run_all({"Assembly": "1", "Bolt": "2"}, convert, archive=True)
+        self.assertIn("2 with history, 0 geometry only, 0 skipped", text)
+        self.assertEqual(archived, ["Assembly", "Bolt"])
+        self.assertIn("2 skipped", self.run_all({"Assembly": "1", "Bolt": "2"}, convert)[0])  # the next run
+
+    def test_cancelled_project_is_not_called_done(self):
+        _, shown, _ = self.run_all({"A": "1"}, mock.Mock(side_effect=addin.Cancelled))
+        self.assertTrue(shown["phase"].startswith("Cancelled"), shown["phase"])
 
     def exporter(self, names):
         """extract.export_step with Fusion's own part played by files that hold the component's name."""
@@ -293,6 +351,7 @@ class Commands(unittest.TestCase):
 class Geometry(unittest.TestCase):
     W, H, R = 300, 200, 2.5
     AT = (100, 60)
+    refuses = ()  # steps Fusion can't export
 
     @classmethod
     def setUpClass(cls):
@@ -326,7 +385,11 @@ class Geometry(unittest.TestCase):
         asked, out = [], os.path.join(self.d, "out.sc")
 
         class Exporter:
+            refuses = self.refuses
+
             def export(self, index, components):
+                if index in self.refuses:
+                    raise RuntimeError("no")
                 asked.append(index)
                 return [{"component": c, "path": Geometry.step, "matrix": I} for c in components]
         plate = [dict(sketch(0, "S0", [[0, 0], [self.W, 0], [self.W, self.H], [0, self.H]]), after={}),
@@ -353,6 +416,51 @@ class Geometry(unittest.TestCase):
             text, asked, _ = self.run_build(dict(sketch(2, "S2", [], (x, y, r)), after=self.full), cut)
             self.assertEqual(asked, want, text)
             self.assertIn("all match Fusion", text)
+
+    def test_small_step_that_could_not_be_read_or_translated(self):
+        """What it did is known: Fusion's result."""
+        for broken in ({"error": "RuntimeError: x"}, {"feature": {}}, {"type": None, "error": "RuntimeError: x"}):
+            text, asked, _ = self.run_build(dict({"index": 2, "name": "E9", "type": "ExtrudeFeature", "component": "c", "after": self.holed}, **broken))
+            self.assertEqual(asked, [2], text)
+
+    def test_small_step_fusion_could_not_export(self):
+        """The hole is missing, far within what the last check allows: not called a match."""
+        hole = {"index": 2, "name": "Hole1", "type": "HoleFeature", "component": "c", "feature": {"bodies": ["c/plate"]}, "after": self.holed}
+        with mock.patch.object(Geometry, "refuses", (2,)):
+            text, _, _ = self.run_build(hole)
+            self.assertNotIn("all match Fusion", text)
+            self.assertIn("final bodies: plate is not quite Fusion's since Hole1", text)
+            # a later step brings the whole body in
+            moved = {"c/plate": dict(self.holed["c/plate"], volume=self.holed["c/plate"]["volume"] * 0.9)}
+            text, asked, _ = self.run_build(dict(hole, after=moved), dict(hole, index=3, name="Hole2"))
+            self.assertEqual(asked, [3], text)
+            self.assertIn("all match Fusion", text)
+
+    def test_one_hole_of_many_missing(self):
+        """In the middle of a plate around the origin, where it doesn't move the centre: 2.4 % of what the step cut."""
+        at = [(12.5 + 25 * i, 20 + 40 * j) for i in range(-5, 5) for j in range(-2, 2)]
+        h, v = math.pi * self.R ** 2 * 5, self.W * self.H * 5.0
+        x, y = self.W / 2, self.H / 2
+        asked = []
+
+        class Exporter:
+            def export(self, index, components):
+                asked.append(index)
+                raise RuntimeError("no")
+        for holes, want in ((40, []), (41, [3])):
+            asked.clear()
+            circles = sketch(2, "S2", [], (0, 0, self.R))
+            flags = circles["sketch"]["curves"][0]
+            circles["sketch"].update(points=[{"id": "P%d" % i, "at": p, "fixed": False, "ref": False} for i, p in enumerate(at)],
+                                     curves=[dict(flags, id="C%d" % i, center="P%d" % i) for i in range(len(at))])
+            full = {"c/plate": {"volume": v, "center": [0, 0, 2.5]}}
+            cut = extrude(3, "S2", ["C0"], at[0], "cut", {"c/plate": {"volume": v - holes * h, "center": [0, 0, 2.5]}})
+            cut["feature"]["profiles"] = [{"sketch": "S2", "loops": [{"outer": True, "curves": ["C%d" % i]}], "point": p} for i, p in enumerate(at)]
+            text = "\n".join(build.build(design([dict(sketch(0, "S0", [[-x, -y], [x, -y], [x, y], [-x, y]]), after={}),
+                                                 extrude(1, "S0", ["C0", "C1", "C2", "C3"], [0, 0], "new", full), dict(circles, after=full), cut]),
+                                         os.path.join(self.d, "many.sc"), CLI, exporter=Exporter()))
+            self.assertIn(" 0 failed", text)
+            self.assertEqual(asked, want, text)
 
     def test_unreadable_last_step_is_not_called_a_match(self):
         text, _, _ = self.run_build({"index": 2, "name": "E9", "type": "ExtrudeFeature", "error": "RuntimeError: x"})

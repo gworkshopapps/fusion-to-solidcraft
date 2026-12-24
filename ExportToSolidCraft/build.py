@@ -89,11 +89,7 @@ class Session:
                 t.join(0.1)
                 if not t.is_alive():
                     break
-                if self.idle:
-                    self.idle()
-                if time.monotonic() - since > self.limit:
-                    raise RuntimeError("SolidCraft gave no answer for %g seconds (%s)" % (
-                        self.limit, params.get("arguments", {}).get("id") or params.get("name") or method))
+                self.wait(since, params.get("arguments", {}).get("id") or params.get("name") or method)
         except BaseException:
             self.p.kill()
             t.join(5)
@@ -101,6 +97,13 @@ class Session:
         if isinstance(got[0], Exception):
             raise got[0]
         return got[0]
+
+    def wait(self, since, what):
+        """Between two looks at whether SolidCraft is done: Fusion's turn, and the time limit."""
+        if self.idle:
+            self.idle()
+        if time.monotonic() - since > self.limit:
+            raise RuntimeError("SolidCraft gave no answer for %g seconds (%s)" % (self.limit, what))
 
     def tool(self, name, args):
         since = time.monotonic()
@@ -112,6 +115,12 @@ class Session:
             body = text
         while isinstance(body, str) and body.startswith("still running:") and "pending" in self.tools:
             # A long step is not cancelled when its call returns early: wait for its result.
+            try:
+                self.wait(since, args.get("id") or name)
+            except BaseException:
+                self.p.kill()
+                raise
+            time.sleep(0.05)  # `pending` may answer at once
             res = self.rpc("tools/call", {"name": "pending", "arguments": {}}, since).get("result", {})
             text = "".join(c.get("text", "") for c in res.get("content", []))
             try:
@@ -154,11 +163,10 @@ class Session:
             ok, r = self.execute("component.create", {"name": HOLDER, "parent": 0, "activate": False})
             self.holder = r.get("component", r.get("id")) if ok and isinstance(r, dict) else False
         active = self.holder not in (None, False) and self.execute("component.activate", {"component": self.holder})[0]
-        try:
-            return self.execute("file.insert_step", dict(params, link=False))
-        finally:
-            if active:
-                self.execute("component.activate", {"component": 0})
+        got = self.execute("file.insert_step", dict(params, link=False))
+        if active:
+            self.execute("component.activate", {"component": 0})
+        return got
 
     def bodies(self):
         ok, m = self.tool("measure", {})
@@ -431,7 +439,7 @@ def drifted(s, after):
             size = fv ** (1 / 3) + math.hypot(*fc)
             # SolidCraft's centre of a freeform body is off by some millionths of its length.
             long = math.dist(*v["bbox"]) if v.get("bbox") else size
-            if abs(r[0] - old[0]) > 0.05 * step + 1e-5 * fv or dist(r[1], old[1]) > (0.1 + 0.05 * 0.01 * size) * step + 3e-6 * fv * max(size, long):
+            if abs(r[0] - old[0]) > 0.02 * step + 1e-5 * fv or dist(r[1], old[1]) > (0.1 + 0.05 * 0.01 * size) * step + 3e-6 * fv * max(size, long):
                 out.append(k)
     s.residuals = now
     return out
@@ -602,6 +610,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
     log, dropped = [], []
     failed, replaced = Watched("failed", event), Watched("fusion", event)
     checked = set()
+    unlike = {}  # body -> the step it could not be made like Fusion's at, too small a difference for the last check
     befores, b4 = {}, {}  # step -> the bodies before it
     for st in data["steps"]:
         befores[st["index"]], b4 = b4, st.get("after", b4)
@@ -629,10 +638,13 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                     print("step %d mismatch %s extra %s" % (last_step, wrong, extra), file=sys.stderr, flush=True)
                 if (wrong or extra) and exporter is not None:
                     if replace_with_fusion(s, exporter, st, wrong, extra, log):
+                        for k in wrong:
+                            unlike.pop(k, None)
                         replaced.append("step %d %s: %s" % (last_step, st["name"], ", ".join(wrong) or "extra bodies removed"))
                         wrong, extra = mismatched(s, st["after"], skip)
                     drifted(s, st["after"])
                 if wrong or extra:
+                    unlike.update(dict.fromkeys(wrong, st["name"]))
                     log.append("after step %d %s: %s" % (last_step, st["name"], "; ".join(compare(s, st["after"], last_step, log, skip=skip))
                                                          or "not quite Fusion's: %s" % ", ".join(wrong)))
             last_step = step if step is not None else last_step
@@ -728,10 +740,16 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 ok2, r2 = s.execute("occurrence.move", {"occurrence": r["occurrence"], "matrix": c["then_move"], "space": "world"})
                 if not ok2:
                     failed.append("placing a copy of %s: %s" % (c["params"]["component"], str(r2)[:200]))
-            if c["command"] == "body.rename" and step is None:
-                final_names[c["params"]["body"]] = c["params"]["name"]
-                if c["params"]["body"] in s.offsets:
-                    s.offsets[c["params"]["name"]] = s.offsets.pop(c["params"]["body"])
+            if c["command"] == "body.rename":
+                a, b = c["params"]["body"], c["params"]["name"]
+                if step is None:
+                    final_names[a] = b
+                for known in (s.offsets, unlike):
+                    if a in known:
+                        known[b] = known.pop(a)
+            if c["command"] == "solid.remove":
+                for k in params["bodies"]:
+                    unlike.pop(k, None)
             if c["command"] == "component.create" and isinstance(r, dict):
                 cid = r.get("component", r.get("id"))
                 if cid is not None:
@@ -751,6 +769,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
         final = {final_names.get(k, k): v for k, v in final.items()}
 
         mismatch = compare(s, final, None, log, skip=skip)
+        mismatch += ["%s is not quite Fusion's since %s" % x for x in unlike.items()]
         mismatch += ["%s can't be checked, SolidCraft measures Fusion's own solid %.0f%% off" % (k, 100 * abs(off[0]) / final[k]["volume"])
                      for k, off in s.offsets.items() if k in final and abs(off[0]) > 0.01 * final[k]["volume"]]
         if data["steps"] and last is not data["steps"][-1]:

@@ -463,6 +463,7 @@ def run_all(app, job):
     progress = ui.createProgressDialog()
     progress.isCancelButtonShown = True
     progress.show("Export Project to SolidCraft", "Listing designs…", 0, 1, 0)
+    cancelled = False
     lines, counts = [], {"with history": 0, "geometry only": 0, "skipped": 0, "failed": 0}
 
     def write():
@@ -482,11 +483,15 @@ def run_all(app, job):
         todo = todo[:job.get("limit")]  # a trial run of the first few
         for n, (project, path, f) in enumerate(todo):
             if progress.wasCancelled:
+                cancelled = True
                 break
             label = "/".join((project,) + path + (f.name,))
             folder = os.path.join(root, *[build.file_name(x) for x in (project,) + path])
+            known = set(done)
             out = own_path(os.path.join(folder, build.file_name(f.name) + ext), f.id, done)
-            if job["skip"] and os.path.exists(out):
+            # One that this run made because another design links it still gets its line and its copies.
+            fresh = file_key(out) in known and ("old", file_key(out)) not in done
+            if job["skip"] and os.path.exists(out) and not fresh:
                 counts["skipped"] += 1
                 lines.append("skipped (already exported): " + label)
                 continue
@@ -502,6 +507,7 @@ def run_all(app, job):
                 lines.append("%s: %s | %s | %s%s" % (how, label, report[2], report[3],
                                                     " | not written: " + ", ".join(missed) if missed else ""))
             except Cancelled:
+                cancelled = True
                 break
             except Exception:
                 counts["failed"] += 1
@@ -517,7 +523,7 @@ def run_all(app, job):
     finally:
         progress.hide()
     status.out = None
-    status.show(title="Export Project to SolidCraft", phase="Done. Saved to " + root, summary=write(),
+    status.show(title="Export Project to SolidCraft", phase=("Cancelled. What is finished is in " if cancelled else "Done. Saved to ") + root, summary=write(),
                 value=1, max=1, done=True, buttons=["report", "folder"])
 
 

@@ -1104,11 +1104,14 @@ def export_step(design, index, components, folder):
             for i in (3, 7, 11):
                 m[i] *= CM
             m = [round(v, 9) for v in m]
-            out.append({"component": name, "path": path, "matrix": m})
+            files = [path]
             if unseen:
-                extra = path[:-5] + "-unseen.step"
-                export_bodies(unseen, extra)
-                out.append({"component": name, "path": extra, "matrix": m})
+                files.append(path[:-5] + "-unseen.step")
+                export_bodies(unseen, files[1])
+            files = [f for f in files if os.path.isfile(f)]
+            if not files:
+                raise RuntimeError("Fusion wrote no STEP file of %s" % name)
+            out += [{"component": name, "path": f, "matrix": m} for f in files]
     finally:
         if tl is None:
             pass
