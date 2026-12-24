@@ -102,6 +102,7 @@ class Translator:
         self.notes = []  # (step index, message) for what could not be carried over
         self.step = None
         self.links = set()  # the linked placements inserted so far
+        self.left_out = set()  # linked designs the person chose not to export
         self.features = {}  # (component, Fusion feature name) -> SolidCraft feature name
         global ROOT
         ROOT = data["document"].split(" v")[0]
@@ -227,6 +228,8 @@ class Translator:
         """One placement of a linked design: each has its own."""
         self.links.add(i)
         occ = self.data["occurrences"][i]
+        if self.data.get("no_links"):
+            return self.left_out.add(occ["linked"])
         m = occ["matrix"]
         turned = abs(m[0] - 1) + abs(m[5] - 1) + abs(m[10] - 1) > 1e-9
         self.emit("component.insert_design", {"path": {"linked": occ["linked"]}, "name": occ["component"],

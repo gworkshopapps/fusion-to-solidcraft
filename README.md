@@ -56,7 +56,8 @@ Fusion's Add-Ins list.
    result in SolidCraft, show the report, or show the folder. The report is saved beside the design
    as `<name>.report.txt`.
 
-Linked designs are exported as their own SolidCraft designs and linked the same way.
+Linked designs are exported as their own SolidCraft designs and linked the same way. The add-in
+asks first. With **No** they are left out, and the report says so.
 Fusion's window is busy while the export runs. Large designs take a few minutes, and **Cancel**
 stops the export. Your Fusion
 design is only read: the timeline is put back where it was and nothing is saved.

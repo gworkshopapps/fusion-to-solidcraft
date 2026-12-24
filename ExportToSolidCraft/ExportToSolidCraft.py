@@ -253,8 +253,20 @@ def work_folder(base):
             n += 1
 
 
-def convert(app, doc, out, cli, modern, progress, done, status, history=True, title=None):
-    """Convert one document (its linked designs first) to `out`; returns the report lines.
+def linked_names(design):
+    """The names of the designs this one links."""
+    names = set()
+    for occ in design.rootComponent.allOccurrences:
+        try:
+            if occ.isReferencedComponent and occ.documentReference:
+                names.add(occ.documentReference.dataFile.name)
+        except Exception:  # a link Fusion can't follow
+            pass
+    return sorted(names)
+
+
+def convert(app, doc, out, cli, modern, progress, done, status, history=True, title=None, links=True):
+    """Convert one document (its linked designs first, unless `links` is off) to `out`; returns the report lines.
     `done`: file -> id of the Fusion design it is of, for the files of this run."""
     import extract
     import build
@@ -264,7 +276,7 @@ def convert(app, doc, out, cli, modern, progress, done, status, history=True, ti
     folder, ext = os.path.dirname(out), os.path.splitext(out)[1]
     notes = []
     # Linked designs become SolidCraft designs next to this one, linked the same way.
-    for occ in design.rootComponent.allOccurrences:
+    for occ in design.rootComponent.allOccurrences if links else ():
         if occ.isReferencedComponent and occ.documentReference:
             name = occ.documentReference.dataFile.name
             target = os.path.join(folder, build.file_name(name) + ext)
@@ -305,6 +317,8 @@ def convert(app, doc, out, cli, modern, progress, done, status, history=True, ti
 
         data = extract.read_design(design, doc.name, on_step=on_step, history=history)
         data["notes"] = data.get("notes", []) + list(dict.fromkeys(notes))
+        if not links:
+            data["no_links"] = True
         for m in data["notes"]:
             status.line("note", m)
         for st in data["steps"]:
@@ -343,7 +357,7 @@ def convert(app, doc, out, cli, modern, progress, done, status, history=True, ti
         return report
 
 
-def convert_any(app, doc, out, cli, modern, progress, done, status, title=None):
+def convert_any(app, doc, out, cli, modern, progress, done, status, title=None, links=True):
     """(report, how): with its history where the design has one and it converts, else its
     geometry only."""
     design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
@@ -352,13 +366,13 @@ def convert_any(app, doc, out, cli, modern, progress, done, status, title=None):
     why = "it has no timeline (direct modelling)"
     if design.designType == adsk.fusion.DesignTypes.ParametricDesignType:
         try:
-            return convert(app, doc, out, cli, modern, progress, done, status, title=title), "with history"
+            return convert(app, doc, out, cli, modern, progress, done, status, title=title, links=links), "with history"
         except Cancelled:
             raise
         except Exception:
             why = "its history could not be converted (%s)" % traceback.format_exc().strip().splitlines()[-1]
     status.line("note", "Geometry only: " + why)
-    report = convert(app, doc, out, cli, modern, progress, done, status, history=False, title=title)
+    report = convert(app, doc, out, cli, modern, progress, done, status, history=False, title=title, links=links)
     note = "NOTE geometry only: " + why
     with open(os.path.splitext(out)[0] + ".report.txt", "a", encoding="utf-8") as f:
         f.write(note + "\n")
@@ -378,6 +392,12 @@ def start_one(app, out=None):
         return
     import build
     ext = ".sc" if modern else ".solidcraft"
+    links, names = True, linked_names(design)
+    if names and out is None:
+        shown = ", ".join(names[:8]) + (" and %d more" % (len(names) - 8) if len(names) > 8 else "")
+        links = ui.messageBox("This design uses linked designs: %s.\n\nExport them too?\n\nWith No they are left out of the SolidCraft design, and the report says so." % shown,
+                              "Export to SolidCraft", adsk.core.MessageBoxButtonTypes.YesNoButtonType,
+                              adsk.core.MessageBoxIconTypes.QuestionIconType) == adsk.core.DialogResults.DialogYes
     if out is None:
         dlg = ui.createFileDialog()
         dlg.title = "Export to SolidCraft"
@@ -393,7 +413,7 @@ def start_one(app, out=None):
             out += ext
         s["folder"] = os.path.dirname(out)
         save_settings(s)
-    _jobs.append({"kind": "one", "out": out, "cli": cli, "modern": modern})
+    _jobs.append({"kind": "one", "out": out, "cli": cli, "modern": modern, "links": links})
     app.fireCustomEvent(EVENT_ID, "")
 
 
@@ -409,7 +429,7 @@ def run_one(app, job):
     except Exception:  # never saved
         done = {file_key(job["out"]): None}
     try:
-        report, how = convert_any(app, doc, job["out"], job["cli"], job["modern"], progress, done, status)
+        report, how = convert_any(app, doc, job["out"], job["cli"], job["modern"], progress, done, status, links=job.get("links", True))
     finally:
         progress.hide()
     out = job["out"]

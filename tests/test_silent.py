@@ -85,6 +85,7 @@ class Files(unittest.TestCase):
         d = doc.products.itemByProductType()
         d.timeline.count = 1
         d.rootComponent.allOccurrences = [linked("New", "1"), linked("New", "1"), linked("New", "2"), linked("Old", "3"), linked("Old", "3")]
+        self.assertEqual(addin.linked_names(d), ["New", "Old"])
         with mock.patch.object(addin, "open_document", return_value=(mock.Mock(), True)), mock.patch.object(addin, "convert_any") as sub, \
                 mock.patch.object(extract, "read_design", return_value={"steps": []}), mock.patch.object(extract, "whole_timeline"), mock.patch.object(addin, "settings", return_value={}), \
                 mock.patch.object(build, "build", side_effect=lambda data, *a, **k: seen.extend(data["notes"])):
@@ -346,6 +347,9 @@ class Commands(unittest.TestCase):
         got = [(c["params"]["name"], c["params"]["translate"][0]) for c in translate.Translator(design(steps, occ)).run()
                if c["command"] == "component.insert_design"]
         self.assertEqual(got, [("Bolt", "0 mm"), ("Bolt", "50 mm"), ("Bolt", "70 mm")])
+        t = translate.Translator(design(steps, occ, no_links=True))
+        self.assertEqual([c for c in t.run() if c["command"] == "component.insert_design"], [])
+        self.assertEqual(t.left_out, {"Bolt"})
 
     def test_a_thread_that_changes_nothing_costs_no_history(self):
         after = {"c/rod": {"volume": 100.0, "center": [0, 0, 0]}}
@@ -478,7 +482,7 @@ class Geometry(unittest.TestCase):
         with mock.patch.object(build.Session, "save", return_value=(False, "disk full")):
             self.assertRaisesRegex(RuntimeError, "disk full", self.run_build)
 
-    def linked(self, matrices, exporter=None, name="both.sc", make=True):
+    def linked(self, matrices, exporter=None, name="both.sc", make=True, **more):
         """A design with its own plate and one placement of a linked one per matrix: (report, bodies of the saved file)."""
         self.run_build()
         if os.path.exists(os.path.join(self.d, "Plate.sc")):
@@ -495,7 +499,7 @@ class Geometry(unittest.TestCase):
         after = dict(after, **{"c/late": {"volume": 500.0, "center": [-15, 5, 2.5]}})
         steps += [dict(sketch(n, "S9", [[-20, 0], [-10, 0], [-10, 10], [-20, 10]]), after=steps[-1]["after"]),
                   extrude(n + 1, "S9", ["C0", "C1", "C2", "C3"], [-15, 5], "new", after)]
-        text = "\n".join(build.build(design(steps, occ), os.path.join(self.d, name), CLI, exporter=exporter))
+        text = "\n".join(build.build(design(steps, occ, **more), os.path.join(self.d, name), CLI, exporter=exporter))
         s = build.Session(CLI, self.d)
         try:
             s.execute("doc.open", {"path": os.path.join(self.d, name)})
@@ -514,6 +518,12 @@ class Geometry(unittest.TestCase):
         self.assertIn("all match Fusion", text)
         centres = sorted([round(x, 3) for x in b["center_of_mass"]] for b in bodies.values())
         self.assertEqual(centres, [[-15, 5, 2.5], [150, 100, 2.5], [650, 100, 2.5], [900, 150, 72.5]])
+
+    def test_linked_designs_left_out_by_choice(self):
+        text, bodies = self.linked([I], name="without.sc", no_links=True)
+        self.assertIn(" 0 failed", text)
+        self.assertIn("final bodies: linked design Plate left out, as chosen", text)
+        self.assertEqual(len(bodies), 2)  # its own two, no linked plate
 
     def test_a_missing_linked_design_is_not_called_a_match(self):
         text, _ = self.linked([I], name="missing.sc", make=False)

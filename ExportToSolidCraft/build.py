@@ -777,6 +777,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
 
         mismatch = compare(s, final, None, log, skip=skip)
         mismatch += ["linked design %s is missing or not in its place" % n for n in unlinked]
+        mismatch += ["linked design %s left out, as chosen" % n for n in sorted(t.left_out)]
         mismatch += ["%s is not quite Fusion's since %s" % x for x in unlike.items()]
         mismatch += ["%s can't be checked, SolidCraft measures Fusion's own solid %.0f%% off" % (k, 100 * abs(off[0]) / final[k]["volume"])
                      for k, off in s.offsets.items() if k in final and abs(off[0]) > 0.01 * final[k]["volume"]]
