@@ -213,11 +213,12 @@ class Exporter:
 
 
 def open_document(app, data_file):
-    """(document, whether it was open already) for a design in Fusion's data panel."""
+    """(document, whether the person had it open already) for a design in Fusion's data panel.
+    Fusion also loads linked designs, hidden, with the assembly that uses them."""
     for d in app.documents:
         try:
             if d.dataFile and d.dataFile.id == data_file.id:
-                return d, True
+                return d, d.isVisible
         except Exception:
             pass
     return app.documents.open(data_file, True), False

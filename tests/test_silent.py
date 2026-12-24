@@ -330,6 +330,14 @@ for line in iter(sys.stdin.readline, ""):
         self.assertEqual(flagged(180463.39, c, 180463.15, [c[0] + moved, c[1], c[2]], 180505.8), ["g"])
 
 
+class Documents(unittest.TestCase):
+    def test_a_design_fusion_loaded_hidden_was_not_open(self):
+        for visible in (True, False):
+            doc = mock.Mock(isVisible=visible)
+            doc.dataFile.id = "bolt"
+            self.assertEqual(addin.open_document(mock.Mock(documents=[doc]), mock.Mock(id="bolt")), (doc, visible))
+
+
 class Commands(unittest.TestCase):
     def test_each_placement_of_a_linked_design(self):
         occ = [{"component": "Bolt", "occurrence": "Bolt:%d" % i, "linked": "Bolt", "matrix": I[:3] + [x] + I[4:]} for i, x in enumerate((0, 5, 7))]
