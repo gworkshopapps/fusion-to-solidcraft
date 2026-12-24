@@ -3,7 +3,10 @@
 <head>
 <meta charset="utf-8">
 <style>
-  body { font: 13px -apple-system, "Segoe UI", sans-serif; margin: 12px; color: #222; background: #f7f7f7; }
+  body { font: 13px -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 12px; color: #222; background: #f7f7f7;
+         /* The list takes the room that is left, so the buttons stay in sight. */
+         box-sizing: border-box; height: 100vh; display: flex; flex-direction: column; }
+  body > * { flex: none; }
   h1 { font-size: 14px; margin: 0 0 8px; word-break: break-all; }
   #phase { margin-bottom: 6px; color: #444; min-height: 1.3em; }
   .bar { height: 8px; background: #ddd; border-radius: 4px; overflow: hidden; }
@@ -11,11 +14,11 @@
   .counts { display: flex; gap: 14px; margin: 10px 0; }
   .counts b { font-size: 16px; display: block; }
   .kept b { color: #1d8a3a; } .fusion b { color: #b06d00; } .failed b { color: #c62828; }
-  #log { background: #fff; border: 1px solid #ddd; border-radius: 4px; height: 220px; overflow-y: auto; padding: 4px 6px; font-size: 12px; }
+  #log { background: #fff; border: 1px solid #ddd; border-radius: 4px; flex: 1 1 0; min-height: 60px; overflow-y: auto; padding: 4px 6px; font-size: 12px; }
   #log div { padding: 2px 0; border-bottom: 1px solid #f0f0f0; }
   #log .fusion { color: #8a5600; } #log .failed { color: #c62828; } #log .note { color: #666; }
   #summary { margin: 10px 0; white-space: pre-wrap; display: none; }
-  .buttons { display: none; gap: 6px; margin-top: 8px; }
+  .buttons { display: none; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   button { font: inherit; padding: 4px 10px; }
 </style>
 </head>
@@ -47,7 +50,6 @@
       var d = document.createElement("div");
       d.className = l[0]; d.textContent = l[1];
       $("log").appendChild(d);
-      $("log").scrollTop = $("log").scrollHeight;
     });
     if (m.reset) { $("log").innerHTML = ""; $("summary").style.display = "none"; $("buttons").style.display = "none"; }
     if (m.summary) { $("summary").textContent = m.summary; $("summary").style.display = "block"; }
@@ -57,6 +59,8 @@
         $("b-" + k).style.display = !m.buttons || m.buttons.indexOf(k) >= 0 ? "" : "none";
       });
     }
+    // Last, because the summary and the buttons make the list smaller.
+    if (m.lines || m.done) $("log").scrollTop = $("log").scrollHeight;
   }
   window.fusionJavaScriptHandler = {
     handle: function (action, data) {
