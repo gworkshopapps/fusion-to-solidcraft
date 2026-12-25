@@ -32,7 +32,7 @@ More detail: [docs/how-it-works.md](docs/how-it-works.md).
 ## Install
 
 1. Install SolidCraft. The add-in needs `solidcraft-cli`, which comes with the app, and finds it
-   on its own. If it can't, it asks once. It is tested with SolidCraft 0.53, 0.54, 0.68 and 0.70, and still
+   on its own. If it can't, it asks once. It is tested with SolidCraft 0.53, 0.54, 0.68, 0.70 and 0.71, and still
    works with releases from before designs became `.sc` files (it then writes `.solidcraft`).
 2. Download `ExportToSolidCraft-<version>.zip` from the
    [latest release](https://github.com/gworkshopapps/fusion-to-solidcraft/releases/latest) and unzip it.
@@ -96,7 +96,7 @@ run goes on.
   rectangular patterns
 - Combine, shell, offset faces, copy/paste and cut/paste of bodies, move, scale, remove, and
   split body
-- Joints: the parts move where the joint puts them
+- Joints and captured positions: the parts move where they put them
 - Components, including components placed more than once
 - Hidden bodies and components
 - Appearances, as colour with metal or glass hints (textures don't carry over), and physical
