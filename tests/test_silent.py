@@ -150,6 +150,14 @@ for line in iter(sys.stdin.readline, ""):
         os.chmod(path, 0o755)
         return path
 
+    def test_on_windows_the_program_behind_the_cli_is_stopped_too(self):
+        s = mock.Mock(spec=build.Session)
+        s.p = mock.Mock(pid=4321)
+        with mock.patch.object(build.os, "name", "nt"), mock.patch.object(build.subprocess, "run") as run:
+            build.Session.stop(s)
+        self.assertEqual(run.call_args[0][0], ["taskkill", "/T", "/F", "/PID", "4321"])
+        s.p.kill.assert_called_once()
+
     @unittest.skipIf(os.name == "nt", "a script stands in for solidcraft-cli")
     def test_solidcraft_hangs_in_the_middle(self):
         """It is stopped after a while, also when it says it is still running for ever, or no

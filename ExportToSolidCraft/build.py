@@ -45,10 +45,18 @@ class Session:
         try:
             self.start()
         except Exception:
-            self.p.kill()
+            self.stop()
             self.close()
             raise
         self.limit = ANSWER_SECONDS
+
+    def stop(self):
+        """End SolidCraft at once. On Windows solidcraft-cli only starts the program that does the
+        work and waits for it: that one has to go too."""
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.p.kill()
 
     def start(self):
         info = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fusion2solidcraft", "version": "1"}})
@@ -92,7 +100,7 @@ class Session:
                     break
                 self.wait(since, params.get("arguments", {}).get("id") or params.get("name") or method)
         except BaseException:
-            self.p.kill()
+            self.stop()
             t.join(5)
             raise
         if isinstance(got[0], Exception):
@@ -119,7 +127,7 @@ class Session:
             try:
                 self.wait(since, args.get("id") or name)
             except BaseException:
-                self.p.kill()
+                self.stop()
                 raise
             time.sleep(0.05)  # `pending` may answer at once
             res = self.rpc("tools/call", {"name": "pending", "arguments": {}}, since).get("result", {})
@@ -183,7 +191,7 @@ class Session:
         try:
             self.p.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            self.p.kill()
+            self.stop()
         self.p.stdout.close()
 
 
