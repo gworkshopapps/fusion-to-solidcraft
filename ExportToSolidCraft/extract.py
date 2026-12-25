@@ -52,10 +52,32 @@ def occ_transform(design, comp):
     return occs.item(0).transform2
 
 
+_twins = []  # components of linked designs that one of this design's own shares its name with
+
+
+def read_twins(design):
+    """Fusion lets a linked design hold a component named like one of the design's own. Told
+    apart by name alone, the own one would count as linked: never checked, never brought in."""
+    del _twins[:]
+    try:
+        linked = []
+        for o in design.rootComponent.allOccurrences:
+            p = o
+            while p is not None and not p.isReferencedComponent:
+                p = p.assemblyContext
+            if p is not None and not any(o.component == c for c in linked):
+                linked.append(o.component)
+        own = {c.name for c in design.allComponents if not any(c == x for x in linked)}
+        _twins.extend(c for c in linked if c.name in own)
+    except Exception:  # then names stay as Fusion has them
+        pass
+
+
 def cname(comp):
     """A component's name without the "/" that parts it from the body's in body_key: a division
     slash looks the same."""
-    return comp.name.replace("/", "\u2215")
+    name = comp.name.replace("/", "\u2215")
+    return name + " (linked)" if any(comp == c for c in _twins) else name
 
 
 def body_key(body):
@@ -899,6 +921,11 @@ def bodies_now(design):
                 vol = None
             d = {"volume": round(vol, 3) if vol is not None else None, "visible": b.isLightBulbOn}
             try:
+                if not b.isSolid:  # a surface has no volume to check: its area stands in
+                    d["area"] = round(b.area * 100.0, 3)  # cm2 -> mm2
+            except Exception:
+                pass
+            try:
                 d["center"] = world_point(design, comp, b.physicalProperties.centerOfMass)
                 bb = b.boundingBox
                 d["bbox"] = [world_point(design, comp, bb.minPoint), world_point(design, comp, bb.maxPoint)]
@@ -996,6 +1023,7 @@ def read_design(design, name, on_step=None, history=True):
     """The whole design as build.py takes it. Without `history` (a design with no timeline, or
     one whose history can't be converted) one step stands for all of Fusion's geometry, which
     then comes in as solids."""
+    read_twins(design)
     data = {"document": name, "units": design.unitsManager.defaultLengthUnits, "parameters": parameters(design),
             "occurrences": components(design), "count": 0, "steps": []}
     if history:

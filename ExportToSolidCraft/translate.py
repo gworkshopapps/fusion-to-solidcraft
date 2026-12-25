@@ -77,6 +77,9 @@ def exact_spline(n):
 def changed(prev, after):
     """The bodies a step made or changed, by Fusion's own numbers."""
     def same(a, b):
+        if "area" in a or "area" in b:  # a surface
+            return ("area" in a and "area" in b and abs(a["area"] - b["area"]) <= 1e-9 * abs(b["area"]) + 1e-3
+                    and math.dist(a.get("center") or [0, 0, 0], b.get("center") or [0, 0, 0]) <= 2e-6)
         return (a.get("volume") is not None and b.get("volume") is not None and abs(a["volume"] - b["volume"]) <= 1e-9 * abs(b["volume"]) + 1e-3
                 and math.dist(a.get("center") or [0, 0, 0], b.get("center") or [0, 0, 0]) <= 2e-6)
     return [k for k, v in after.items() if k not in prev or not same(prev[k], v)]

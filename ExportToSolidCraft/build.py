@@ -39,6 +39,7 @@ class Session:
         # body -> (volume, centre) SolidCraft measures more than Fusion for Fusion's own result
         # of it: SolidCraft's volume of some freeform faces is off. Later steps compare changes.
         self.offsets = {}
+        self.area_off = {}  # surface -> the area SolidCraft measures more than Fusion for Fusion's own result of it
         self.residuals = {}  # body -> how far SolidCraft was from Fusion after the last checked step (see drifted)
         self.linked = set()  # bodies of linked designs: theirs to check and name, never this design's
         self.limit = START_SECONDS  # another program picked as solidcraft-cli may never answer
@@ -414,13 +415,31 @@ def measured(s, k, b):
     return sv, c
 
 
+def surface_off(s, k, v, b, tol=0.002):
+    """For a surface of Fusion's (an area, no volume): what is wrong with SolidCraft's, or None."""
+    if b is None:
+        return "%s missing" % k
+    if b.get("volume_mm3") is not None:
+        return "%s is a solid, a surface in Fusion" % k
+    a = (b.get("area_mm2") or 0.0) - s.area_off.get(k, 0.0)
+    if abs(a - v["area"]) > tol * max(v["area"], 1.0):
+        return "%s area %.1f, Fusion %.1f" % (k, a, v["area"])
+    return None
+
+
 def mismatched(s, after, skip=(), tol=0.002):
     """Bodies that differ from Fusion's (wrong volume or place, or missing), and bodies Fusion
     doesn't have."""
     have = s.bodies()
     wrong = []
     for k, v in after.items():
-        if k.split("/", 1)[0] in skip or v.get("volume") is None:
+        if k.split("/", 1)[0] in skip:
+            continue
+        if "area" in v:
+            if surface_off(s, k, v, have.get(k), tol):
+                wrong.append(k)
+            continue
+        if v.get("volume") is None:
             continue
         b = have.get(k)
         sv, c = measured(s, k, b) if b else (None, None)
@@ -546,6 +565,9 @@ def replace_with_fusion(s, exporter, step, wrong, extra, log):
                 continue
             s.offsets.pop(target, None)
             v = after.get(target, {})
+            s.area_off.pop(target, None)
+            if "area" in v and b.get("area_mm2") is not None and b.get("volume_mm3") is None:
+                s.area_off[target] = b["area_mm2"] - v["area"]  # SolidCraft's area of a freeform face can be off, as its volume
             if b.get("volume_mm3") is not None and v.get("volume") and abs(b["volume_mm3"] - v["volume"]) > 0.002 * v["volume"]:
                 s.offsets[target] = (b["volume_mm3"] - v["volume"],
                                      [a - d for a, d in zip(b.get("center_of_mass") or v.get("center", [0, 0, 0]), v.get("center", [0, 0, 0]))])
@@ -567,6 +589,11 @@ def compare(s, after, step, log, tol=0.002, skip=()):
     bad = []
     for k, v in after.items():
         if k.split("/", 1)[0] in skip:
+            continue
+        if "area" in v:
+            off = surface_off(s, k, v, have.get(k), tol)
+            if off:
+                bad.append(off)
             continue
         fv = v.get("volume")
         if fv is None:
@@ -765,7 +792,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 a, b = c["params"]["body"], c["params"]["name"]
                 if step is None:
                     final_names[a] = b
-                for known in (s.offsets, unlike):
+                for known in (s.offsets, s.area_off, unlike):
                     if a in known:
                         known[b] = known.pop(a)
             if c["command"] == "solid.remove":
@@ -796,6 +823,8 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
         mismatch += ["%s is not quite Fusion's since %s" % x for x in unlike.items()]
         mismatch += ["%s can't be checked, SolidCraft measures Fusion's own solid %.0f%% off" % (k, 100 * abs(off[0]) / final[k]["volume"])
                      for k, off in s.offsets.items() if k in final and abs(off[0]) > 0.01 * final[k]["volume"]]
+        mismatch += ["%s can't be checked, SolidCraft measures Fusion's own surface %.0f%% off" % (k, 100 * abs(off) / final[k]["area"])
+                     for k, off in s.area_off.items() if final.get(k, {}).get("area") and abs(off) > 0.01 * final[k]["area"]]
         if data["steps"] and last is not data["steps"][-1]:
             mismatch.append("not checked, Fusion's bodies after %s could not be read" % data["steps"][-1]["name"])
         ok, r = s.save(os.path.abspath(out))

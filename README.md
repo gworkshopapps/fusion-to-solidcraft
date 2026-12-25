@@ -32,7 +32,7 @@ More detail: [docs/how-it-works.md](docs/how-it-works.md).
 ## Install
 
 1. Install SolidCraft. The add-in needs `solidcraft-cli`, which comes with the app, and finds it
-   on its own. If it can't, it asks once. It is tested with SolidCraft 0.53, 0.54, 0.68, 0.70 and 0.71, and still
+   on its own. If it can't, it says so and lets you show where SolidCraft is. It is tested with SolidCraft 0.53, 0.54, 0.68, 0.70 and 0.71, and still
    works with releases from before designs became `.sc` files (it then writes `.solidcraft`).
 2. Download `ExportToSolidCraft-<version>.zip` from the
    [latest release](https://github.com/gworkshopapps/fusion-to-solidcraft/releases/latest) and unzip it.
@@ -56,8 +56,9 @@ Fusion's Add-Ins list.
    result in SolidCraft, show the report, or show the folder. The report is saved beside the design
    as `<name>.report.txt`.
 
-Linked designs are exported as their own SolidCraft designs and linked the same way. The add-in
-asks first. With **No** they are left out, and the report says so.
+Linked designs are exported as their own SolidCraft designs and linked the same way. A design
+that has them first shows a panel with the tick box **Export linked designs too**. Without the
+tick they are left out, and the report says so.
 Fusion's window is busy while the export runs. Large designs take a few minutes, and **Cancel**
 stops the export. Your Fusion
 design is only read: the timeline is put back where it was and nothing is saved.
@@ -109,6 +110,8 @@ component, **From Fusion (no history)**, until they are moved into their own.
 
 **Not mapped yet** (these come in as Fusion's result): hole, patterns along a path, patterns of
 features, sweeps along closed paths, delete face, base features, and sheet metal.
+
+Surface bodies come over too. They have no volume, so they are checked by their area.
 
 **Not carried over:** mesh bodies. The report names each one.
 

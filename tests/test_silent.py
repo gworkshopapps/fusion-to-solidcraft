@@ -113,12 +113,74 @@ class Files(unittest.TestCase):
                 self.assertRaises(Exception, build.probe, path)
             ui = mock.Mock()
             ui.createFileDialog().filename = silent
-            ui.createFileDialog().showOpen.return_value = "ok"
+            ui.createFileDialog().showOpen.return_value = ui.messageBox.return_value = "ok"
             with mock.patch.object(addin, "settings", return_value={"cli": echo}), mock.patch.object(addin, "save_settings") as save, \
                     mock.patch.object(addin.shutil, "which", return_value=None), mock.patch.object(addin.os.path, "isfile", lambda p: p == echo), \
+                    mock.patch.object(addin.adsk.core, "MessageBoxButtonTypes", mock.Mock(), create=True), \
                     mock.patch.object(addin.adsk.core, "DialogResults", mock.Mock(DialogOK="ok"), create=True):
                 self.assertEqual(addin.find_cli(ui), (None, False))
+                # the person is told what is missing before any file window, and may stop there
+                self.assertIn("needs SolidCraft", ui.messageBox.call_args_list[0][0][0])
+                self.assertIn("not a working SolidCraft", ui.messageBox.call_args_list[1][0][0])
+                ui.messageBox.return_value, shown = "cancel", ui.createFileDialog().showOpen.call_count
+                self.assertEqual(addin.find_cli(ui), (None, False))
+                self.assertEqual(ui.createFileDialog().showOpen.call_count, shown)
             save.assert_not_called()
+
+    def test_solidcraft_itself_picked_instead_of_its_cli(self):
+        exe = "solidcraft-cli.exe" if os.name == "nt" else "solidcraft-cli"
+        self.assertEqual(addin.cli_of("/Apps/SolidCraft.app"), os.path.join("/Apps/SolidCraft.app", "Contents", "MacOS", exe))
+        self.assertEqual(addin.cli_of(os.path.join("x", "SolidCraft.exe")), os.path.join("x", exe))
+        self.assertEqual(addin.cli_of(os.path.join("x", "solidcraft-cli")), os.path.join("x", "solidcraft-cli"))
+
+    def test_a_failed_export_says_so_in_plain_words(self):
+        """One sentence and what to do; the traceback goes into a file beside the export."""
+        trace = "Traceback (most recent call last):\n  File x\nRuntimeError: SolidCraft stopped\n"
+        text, path = addin.failure({"kind": "one", "out": os.path.join(self.d, "part.sc")}, trace)
+        self.assertEqual(path, os.path.join(self.d, "part.error.txt"))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), trace)
+        self.assertNotIn("Traceback", text)
+        self.assertIn("RuntimeError: SolidCraft stopped", text)
+        self.assertIn(path, text)
+        text, path = addin.failure({"kind": "all", "folder": os.path.join(self.d, "not there")}, trace)
+        self.assertIsNone(path)
+        self.assertIn("did not finish", text)
+
+    def test_the_result_in_plain_words(self):
+        self.assertEqual(addin.verdict(["", "", "", "final bodies: all match Fusion"]), "Every body matches Fusion (volume and centre of mass).")
+        self.assertIn("Check in SolidCraft: c/plate missing.", addin.verdict(["", "", "", "final bodies: c/plate missing"]))
+
+    def test_a_rolled_back_timeline_is_said(self):
+        tl = mock.Mock(markerPosition=2, count=5)
+        tl.item = lambda i: types.SimpleNamespace(name="Fillet%d" % i)
+        self.assertIn("before Fillet2", addin.marker_note(mock.Mock(timeline=tl))[0])
+        tl.markerPosition = 5
+        self.assertEqual(addin.marker_note(mock.Mock(timeline=tl)), [])
+
+    def test_the_window_closed_during_the_export_comes_back_with_the_result(self):
+        st = addin.Status.__new__(addin.Status)
+        st.ready, st.palette = True, mock.Mock(isVisible=False)
+        with mock.patch.object(addin.adsk, "doEvents", create=True):
+            st.show(phase="Reading")
+            self.assertFalse(st.palette.isVisible)
+            st.show(phase="Done", done=True)
+        self.assertTrue(st.palette.isVisible)
+
+    def test_linked_designs_are_asked_about_in_the_commands_own_panel(self):
+        """Not in a message box, which can open behind another Fusion window. No links: no panel."""
+        def occ(name):
+            return mock.Mock(isReferencedComponent=True, **{"documentReference.dataFile.name": name})
+        for names, env, want in ((["Bolt", "Nut"], {}, True), ([], {}, False), (["Bolt"], {"F2S_OUT": "x"}, False)):
+            design = mock.Mock(**{"rootComponent.allOccurrences": [occ(n) for n in names]})
+            app, cmd = mock.Mock(**{"activeDocument.products.itemByProductType.return_value": design}), mock.Mock()
+            with mock.patch.dict(os.environ, env):
+                addin.ask_links(app, cmd)
+            self.assertEqual(cmd.commandInputs.addBoolValueInput.called, want)
+            if want:
+                self.assertEqual(cmd.commandInputs.addBoolValueInput.call_args[0][0], "links")
+                self.assertIn("Bolt, Nut", cmd.commandInputs.addTextBoxCommandInput.call_args[0][2])
+        app.userInterface.messageBox.assert_not_called()
 
     def hanging(self, mode):
         """A solidcraft-cli that starts well and then hangs."""
@@ -297,6 +359,27 @@ for line in iter(sys.stdin.readline, ""):
                 Comp.bRepBodies.append(self)
         keys = [extract.body_key(b) for b in (Body("Lid"), Body("Pin"), Body("Lid"))]
         self.assertEqual(keys, ["1\u22154 bolt/Lid", "1\u22154 bolt/Pin", "1\u22154 bolt/Lid (2)"])
+
+    def test_an_own_component_named_like_one_in_a_linked_design(self):
+        """It would count as linked: never checked, and Fusion's result for it left out."""
+        class Comp:
+            def __init__(self, name):
+                self.name, self.bRepBodies = name, []
+
+        class Occ:
+            def __init__(self, comp, linked=False, parent=None):
+                self.component, self.isReferencedComponent, self.assemblyContext = comp, linked, parent
+                self.fullPathName, self.isVisible, self.documentReference = comp.name, True, None
+                self.transform2 = mock.Mock(asArray=lambda: list(I))
+        root, own, bolt, inner = Comp("root"), Comp("Component1"), Comp("Bolt"), Comp("Component1")
+        link = Occ(bolt, True)
+        d = mock.Mock(rootComponent=root, allComponents=[root, own, bolt, inner])
+        root.allOccurrences = [Occ(own), link, Occ(inner, parent=link)]
+        self.addCleanup(extract._twins.clear)
+        extract.read_twins(d)
+        self.assertEqual([extract.cname(c) for c in (own, bolt, inner)], ["Component1", "Bolt", "Component1 (linked)"])
+        t = translate.Translator(design([], extract.components(d)))
+        self.assertEqual(t.linked_components(), {"Bolt", "Component1 (linked)"})
 
     def test_timeline_is_put_back(self):
         """Also when the export fails: the marker, and the groups that were collapsed."""
@@ -512,6 +595,35 @@ class Geometry(unittest.TestCase):
                                          os.path.join(self.d, "many.sc"), CLI, exporter=Exporter()))
             self.assertIn(" 0 failed", text)
             self.assertEqual(asked, want, text)
+
+    def test_a_surface_body_comes_in_once_and_is_checked_by_its_area(self):
+        """It has no volume to compare. Fusion's result of it came in again at every later step."""
+        s = build.Session(CLI, self.d)
+        step = os.path.join(self.d, "skin.step")
+        try:
+            for z in (20, 30):
+                for c, p in (("sketch.create", {"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "L%d" % z}),
+                             ("sketch.line", {"points": [[0, 0], [20, 0]], "ids": ["C0"]}), ("sketch.finish", {})):
+                    assert s.execute(c, p)[0]
+            ok, r = s.execute("surface.loft", {"sections": [{"sketch": "L20", "curves": ["C0"]}, {"sketch": "L30", "curves": ["C0"]}]})
+            assert ok, r
+            s.execute("body.rename", {"body": r["created_bodies"][0], "name": "skin"})
+            assert s.execute("file.export_step", {"path": step})[0]
+        finally:
+            s.close()
+        for area, match in ((200.0, True), (260.0, False)):
+            both = dict(self.full, **{"c/skin": {"volume": 0.0, "area": area}})
+            steps = [{"index": 2, "name": "Patch1", "type": "PatchFeature", "component": "c", "feature": {}, "after": both}]
+            steps += [dict(sketch(i, "S%d" % i, [[0, 0], [10, 0], [10, 10]]), after=both) for i in (3, 4)]
+            with mock.patch.object(Geometry, "step", step):
+                text, asked, bodies = self.run_build(*steps)
+            self.assertIn("skin", bodies)
+            if match:
+                self.assertEqual(asked, [2], text)
+                self.assertIn("all match Fusion", text)
+            else:
+                self.assertEqual(asked, [2], text)  # Fusion's own, measured otherwise: said, not brought in again and again
+                self.assertIn("skin can't be checked, SolidCraft measures Fusion's own surface 23% off", text)
 
     def test_unreadable_last_step_is_not_called_a_match(self):
         text, _, _ = self.run_build({"index": 2, "name": "E9", "type": "ExtrudeFeature", "error": "RuntimeError: x"})

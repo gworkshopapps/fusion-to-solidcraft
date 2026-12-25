@@ -22,6 +22,8 @@ CMD_ALL_ID = "ExportProjectToSolidCraftCmd"
 EVENT_ID = "ExportToSolidCraftJob"
 PALETTE_ID = "ExportToSolidCraftStatus"
 ALL_PROJECTS = "All projects"
+SOLIDCRAFT_URL = "https://github.com/tangency-labs/solidcraft"
+ISSUES_URL = "https://github.com/gworkshopapps/fusion-to-solidcraft/issues"
 SETTINGS = os.path.join(os.path.expanduser("~"), ".fusion2solidcraft.json")
 _handlers = []
 _jobs = []
@@ -70,18 +72,35 @@ def find_cli(ui):
                 return c, build.probe(c)[1]
             except Exception:
                 pass
+    if ui.messageBox("The export needs SolidCraft, and it was not found on this computer.\n\n"
+                     "Install it from %s and click Export again.\n\n"
+                     "If it is installed already, click OK and show where it is." % SOLIDCRAFT_URL, "Export to SolidCraft",
+                     adsk.core.MessageBoxButtonTypes.OKCancelButtonType) != adsk.core.DialogResults.DialogOK:
+        return None, False
     dlg = ui.createFileDialog()
-    dlg.title = "Where is solidcraft-cli?"
+    dlg.title = "Where is SolidCraft?"
     if dlg.showOpen() != adsk.core.DialogResults.DialogOK:
         return None, False
+    cli = cli_of(dlg.filename)
     try:
-        modern = build.probe(dlg.filename)[1]
+        modern = build.probe(cli)[1]
     except Exception:
-        ui.messageBox("This is not a working solidcraft-cli:\n" + dlg.filename)
+        ui.messageBox("This is not a working SolidCraft:\n%s\n\nPick the SolidCraft program itself, or the "
+                      "solidcraft-cli that comes with it." % dlg.filename, "Export to SolidCraft")
         return None, False
-    s["cli"] = dlg.filename
+    s["cli"] = cli
     save_settings(s)
-    return dlg.filename, modern
+    return cli, modern
+
+
+def cli_of(path):
+    """solidcraft-cli for what the person picked: itself, or the one in the SolidCraft they picked."""
+    exe = "solidcraft-cli.exe" if os.name == "nt" else "solidcraft-cli"
+    if path.rstrip("/").endswith(".app"):
+        return os.path.join(path, "Contents", "MacOS", exe)
+    if os.path.basename(path).lower() in ("solidcraft", "solidcraft.exe"):
+        return os.path.join(os.path.dirname(path), exe)
+    return path
 
 
 def find_app(cli):
@@ -185,6 +204,11 @@ class Status:
         self.show(reset=True)
 
     def show(self, **m):
+        if m.get("done"):
+            try:  # closed while the export ran: the result and its buttons are in it
+                self.palette.isVisible = True
+            except Exception:
+                pass
         if self.ready:
             try:
                 self.palette.sendInfoToHTML("show", json.dumps(m))
@@ -266,6 +290,39 @@ def linked_names(design):
     return sorted(names)
 
 
+def marker_note(design):
+    """What the report says when the person had rolled the timeline back."""
+    try:
+        tl = design.timeline
+        if tl.markerPosition < tl.count:
+            return ["the timeline was rolled back to before %s: all its steps are exported, also the ones after the marker" % tl.item(tl.markerPosition).name]
+    except Exception:  # a note less, the export itself is the same
+        pass
+    return []
+
+
+def verdict(report):
+    """The report's line on the final bodies, in plain words for the status window."""
+    line = report[3][len("final bodies: "):]
+    if line == "all match Fusion":
+        return "Every body matches Fusion (volume and centre of mass)."
+    return "Not everything matches Fusion. Check in SolidCraft: %s.\nThe report has the details." % line
+
+
+def failure(job, text):
+    """(sentence for the person, file with the details or None) for an export that raised `text`."""
+    base = os.path.splitext(job["out"])[0] if job["kind"] == "one" else os.path.join(job["folder"], "export")
+    path = base + ".error.txt"
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        path = None
+    return ("The export did not finish:\n%s\n\nYour Fusion design was only read, nothing in it was saved.\n\n"
+            "%sIf it happens again, please report it at %s"
+            % (text.strip().splitlines()[-1], "The details are in %s\n" % path if path else "", ISSUES_URL)), path
+
+
 def convert(app, doc, out, cli, modern, progress, done, status, history=True, title=None, links=True):
     """Convert one document (its linked designs first, unless `links` is off) to `out`; returns the report lines.
     `done`: file -> id of the Fusion design it is of, for the files of this run."""
@@ -275,7 +332,7 @@ def convert(app, doc, out, cli, modern, progress, done, status, history=True, ti
         doc.activate()
     design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
     folder, ext = os.path.dirname(out), os.path.splitext(out)[1]
-    notes = []
+    notes = marker_note(design) if history else []
     # Linked designs become SolidCraft designs next to this one, linked the same way.
     for occ in design.rootComponent.allOccurrences if links else ():
         if occ.isReferencedComponent and occ.documentReference:
@@ -380,8 +437,9 @@ def convert_any(app, doc, out, cli, modern, progress, done, status, title=None, 
     return report + [note], "geometry only"
 
 
-def start_one(app, out=None):
-    """Export the open design: ask where to (unless `out` says), then run outside the command."""
+def start_one(app, out=None, links=True):
+    """Export the open design: ask where to (unless `out` says), then run outside the command.
+    `links`: the person's answer on linked designs (see CreatedHandler)."""
     ui = app.userInterface
     doc = app.activeDocument
     design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType")) if doc else None
@@ -393,12 +451,6 @@ def start_one(app, out=None):
         return
     import build
     ext = ".sc" if modern else ".solidcraft"
-    links, names = True, linked_names(design)
-    if names and out is None:
-        shown = ", ".join(names[:8]) + (" and %d more" % (len(names) - 8) if len(names) > 8 else "")
-        links = ui.messageBox("This design uses linked designs: %s.\n\nExport them too?\n\nWith No they are left out of the SolidCraft design, and the report says so." % shown,
-                              "Export to SolidCraft", adsk.core.MessageBoxButtonTypes.YesNoButtonType,
-                              adsk.core.MessageBoxIconTypes.QuestionIconType) == adsk.core.DialogResults.DialogYes
     if out is None:
         dlg = ui.createFileDialog()
         dlg.title = "Export to SolidCraft"
@@ -436,7 +488,7 @@ def run_one(app, job):
     out = job["out"]
     status.out, status.folder, status.report = out, os.path.dirname(out), os.path.splitext(out)[0] + ".report.txt"
     status.show(title=doc.name, phase="Done (%s). Saved to %s" % (how, out),
-                summary="\n".join(report[2:4]), done=True, buttons=["open", "report", "folder"])
+                summary=verdict(report), done=True, buttons=["open", "report", "folder"])
 
 
 def designs(project):
@@ -564,24 +616,51 @@ class JobHandler(adsk.core.CustomEventHandler):
                 if _status[0]:
                     _status[0].show(phase="Cancelled.")
             except Exception:
-                if _status[0]:
-                    _status[0].show(phase="Failed.", lines=[["failed", traceback.format_exc().strip().splitlines()[-1]]])
-                ui.messageBox("Export to SolidCraft failed:\n" + traceback.format_exc())
+                text, path = failure(job, traceback.format_exc())
+                st = _status[0]
+                if st:
+                    st.out, st.report, st.folder = None, path, os.path.dirname(path) if path else None
+                    st.show(phase="The export did not finish.", lines=[["failed", text.splitlines()[1]]], done=True,
+                            buttons=["report", "folder"] if path else [])
+                ui.messageBox(text, "Export to SolidCraft")
 
 
 class ExecuteHandler(adsk.core.CommandEventHandler):
     def notify(self, args):
         app = adsk.core.Application.get()
         try:
-            start_one(app, os.environ.pop("F2S_OUT", None))
+            box = adsk.core.CommandEventArgs.cast(args).command.commandInputs.itemById("links")
+            start_one(app, os.environ.pop("F2S_OUT", None), box.value if box else True)
         except Exception:
-            app.userInterface.messageBox("Export to SolidCraft failed:\n" + traceback.format_exc())
+            app.userInterface.messageBox("Export to SolidCraft could not start:\n" + traceback.format_exc())
+
+
+def ask_links(app, cmd):
+    """A design with linked designs gets a panel with a tick box for them and an Export button.
+    Fusion shows a command's own panel in front; a message box can open behind another window.
+    Without inputs the command runs at once."""
+    doc = app.activeDocument
+    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType")) if doc else None
+    names = linked_names(design) if design else []
+    if not names or "F2S_OUT" in os.environ:
+        return
+    shown = ", ".join(names[:8]) + (" and %d more" % (len(names) - 8) if len(names) > 8 else "")
+    cmd.okButtonText = "Export"
+    cmd.commandInputs.addBoolValueInput("links", "Export linked designs too", True, "", True)
+    cmd.commandInputs.addTextBoxCommandInput("about", "", "This design uses linked designs: %s. Each becomes its own SolidCraft "
+                                             "design next to this one. Without the tick they are left out, and the report "
+                                             "says so." % shown, 4, True)
 
 
 class CreatedHandler(adsk.core.CommandCreatedEventHandler):
     def notify(self, args):
+        cmd = adsk.core.CommandCreatedEventArgs.cast(args).command
+        try:
+            ask_links(adsk.core.Application.get(), cmd)
+        except Exception:  # then the export runs with them, as it did before there was a question
+            pass
         h = ExecuteHandler()
-        args.command.execute.add(h)
+        cmd.execute.add(h)
         _handlers.append(h)
 
 
