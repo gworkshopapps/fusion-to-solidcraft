@@ -387,11 +387,11 @@ def totals(s):
     return [v] + m
 
 
-def delta_matches(before, now, want):
+def delta_miss(before, now, want):
+    """How far a step's change of the total volume and its moment is from Fusion's, as one number."""
     got = [a - b for a, b in zip(now, before)]
-    tol_v = 0.005 * abs(want[0]) + 0.5
-    tol_m = 0.005 * math.sqrt(sum(x * x for x in want[1:])) + 0.05 * abs(want[0]) + 5.0
-    return abs(got[0] - want[0]) <= tol_v and math.sqrt(sum((a - b) ** 2 for a, b in zip(got[1:], want[1:]))) <= tol_m
+    arm = math.sqrt(sum(x * x for x in want[1:])) / max(abs(want[0]), 1e-9) + 1.0
+    return abs(got[0] - want[0]) * arm + math.sqrt(sum((a - b) ** 2 for a, b in zip(got[1:], want[1:])))
 
 
 def measured(s, k, b):
@@ -608,7 +608,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 notes.append((c["step"], "linked design %s not converted yet: convert it first" % p["linked"]))
     steps = {st["index"]: st for st in data["steps"]}
     s = Session(cli, os.path.dirname(os.path.abspath(out)), idle)
-    log, dropped, unlinked = [], [], []
+    log, dropped, unlinked, uncopied = [], [], [], []
     failed, replaced = Watched("failed", event), Watched("fusion", event)
     checked = set()
     unlike = {}  # body -> the step it could not be made like Fusion's at, too small a difference for the last check
@@ -694,23 +694,23 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
             elif not ok:
                 ok, r = s.execute(c["command"], params)
             first = r
-            if ok and before is not None and not delta_matches(before, totals(s), c["delta"]):
-                # Built, but not as Fusion has it: try the other ways (flipped, axis reversed).
-                for t in c["tries"]:
-                    if not t or not s.undo():
+            miss = delta_miss(before, totals(s), c["delta"]) if ok and before is not None else 0
+            if before is not None and miss > 1e-6 * math.sqrt(sum(x * x for x in c["delta"][1:])) + 1e-3:
+                # Not plainly as Fusion has it: keep the way (flipped, axis reversed) that is
+                # nearest. A wrong way can be within what the check after the step allows.
+                for other in c["tries"]:
+                    if not other or not s.undo():
                         break
-                    ok2, r2 = s.execute(c["command"], t)
-                    if ok2 and delta_matches(before, totals(s), c["delta"]):
+                    ok2, r2 = s.execute(c["command"], other)
+                    if ok2 and delta_miss(before, totals(s), c["delta"]) < 0.5 * miss:
                         log.append("step %s %s: built the other way round" % (step, c["command"]))
                         r = r2
                         break
                     if ok2:
                         s.undo()
-                    ok3, r3 = s.execute(c["command"], params)
-                    if not ok3:
-                        ok, r = ok2, r2
+                    ok, r = s.execute(c["command"], params)
+                    if not ok:
                         break
-                    r = r3
             for alt in c.get("alts") or []:
                 if ok:
                     break
@@ -736,6 +736,8 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 (dropped if c["optional"] else failed).append(msg)
                 if c["command"] == "component.insert_design":
                     unlinked.append(params["name"])
+                if c["command"] == "occurrence.copy":
+                    uncopied.append(c["params"]["component"])
                 if step is not None and c["command"].startswith("solid."):
                     must.setdefault(step, []).extend(translate.changed(befores[step], steps[step].get("after", {})))
                 continue
@@ -747,6 +749,8 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                     failed.append("placing %s: %s" % (c["params"].get("component") or c["params"]["name"], str(r2)[:200]))
                     if c["command"] == "component.insert_design":
                         unlinked.append(params["name"])
+                    else:
+                        uncopied.append(c["params"]["component"])
             if c["command"] == "body.rename":
                 a, b = c["params"]["body"], c["params"]["name"]
                 if step is None:
@@ -778,6 +782,7 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
         mismatch = compare(s, final, None, log, skip=skip)
         mismatch += ["linked design %s is missing or not in its place" % n for n in unlinked]
         mismatch += ["linked design %s left out, as chosen" % n for n in sorted(t.left_out)]
+        mismatch += ["a copy of %s is missing or not in its place" % n for n in uncopied]
         mismatch += ["%s is not quite Fusion's since %s" % x for x in unlike.items()]
         mismatch += ["%s can't be checked, SolidCraft measures Fusion's own solid %.0f%% off" % (k, 100 * abs(off[0]) / final[k]["volume"])
                      for k, off in s.offsets.items() if k in final and abs(off[0]) > 0.01 * final[k]["volume"]]

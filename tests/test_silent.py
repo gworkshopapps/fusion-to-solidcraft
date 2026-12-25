@@ -358,6 +358,24 @@ class Commands(unittest.TestCase):
         self.assertEqual([c["params"]["bodies"] for c in t.run() if c["command"] == "fusion.fallback"], [["c/rod"], []])
         self.assertIn("left out", t.notes[-1][1])
 
+    def test_a_captured_position_moves_the_bodies(self):
+        """Dragging a component and capturing its position keeps the history of its bodies."""
+        before, after = {"c/rod": {"volume": 100.0, "center": [5, 5, 5]}}, {"c/rod": {"volume": 100.0, "center": [55, 5, 5]}}
+        t = translate.Translator(design([{"index": 0, "name": "E", "type": "Geometry", "after": before},
+                                         {"index": 1, "name": "Position1", "type": "Snapshot", "feature": {"bodies": []}, "after": after,
+                                          "placements_before": {"c": I}, "placements_after": {"c": I[:3] + [5] + I[4:]}}]))
+        moves = [c["params"] for c in t.run() if c["step"] == 1]
+        self.assertEqual([(m["bodies"], m["translate"]) for m in moves], [(["c/rod"], ["50 mm", "0 mm", "0 mm"])])
+
+    def test_a_pattern_all_the_way_round_is_built_once(self):
+        """The other way round is only another way for part of a circle."""
+        def tries(angle):
+            f = {"inputs": ["c/rod"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": "6", "angle": angle, "bodies": []}
+            t = translate.Translator(design([{"index": 0, "name": "P", "type": "CircularPatternFeature", "feature": f, "after": {}}]))
+            return [c.get("tries") for c in t.run() if c["command"] == "solid.pattern.circular"]
+        self.assertEqual(tries("360 deg"), [None])
+        self.assertEqual(tries("90 deg")[0][0]["axis"]["dir"], [0, 0, -1])
+
 
 @unittest.skipUnless(CLI, "needs solidcraft-cli")
 class Geometry(unittest.TestCase):
@@ -392,6 +410,10 @@ class Geometry(unittest.TestCase):
     def tearDownClass(cls):
         cls.dir.cleanup()
 
+    def plate(self):
+        return [dict(sketch(0, "S0", [[0, 0], [self.W, 0], [self.W, self.H], [0, self.H]]), after={}),
+                extrude(1, "S0", ["C0", "C1", "C2", "C3"], [200, 150], "new", self.full)]
+
     def run_build(self, *steps, **more):
         """(report, the steps Fusion was asked for, the saved bodies' volumes)"""
         asked, out = [], os.path.join(self.d, "out.sc")
@@ -404,9 +426,7 @@ class Geometry(unittest.TestCase):
                     raise RuntimeError("no")
                 asked.append(index)
                 return [{"component": c, "path": Geometry.step, "matrix": I} for c in components]
-        plate = [dict(sketch(0, "S0", [[0, 0], [self.W, 0], [self.W, self.H], [0, self.H]]), after={}),
-                 extrude(1, "S0", ["C0", "C1", "C2", "C3"], [200, 150], "new", self.full)]
-        text = "\n".join(build.build(design(plate + list(steps), **more), out, CLI, exporter=Exporter()))
+        text = "\n".join(build.build(design(self.plate() + list(steps), **more), out, CLI, exporter=Exporter()))
         s = build.Session(CLI, self.d)
         try:
             s.execute("doc.open", {"path": out})
@@ -482,7 +502,69 @@ class Geometry(unittest.TestCase):
         with mock.patch.object(build.Session, "save", return_value=(False, "disk full")):
             self.assertRaisesRegex(RuntimeError, "disk full", self.run_build)
 
-    def linked(self, matrices, exporter=None, name="both.sc", make=True, **more):
+    def test_a_chamfer_built_the_wrong_way_round(self):
+        """Its two distances swapped move the plate's centre by a thousandth of a millimetre, which
+        the check after the step allows: the way nearest Fusion's is kept."""
+        edge, sizes = [self.W, self.H / 2, 5], {"distance": "1 mm", "distance2": "3 mm"}
+        s, truth = build.Session(CLI, self.d), {}
+        try:
+            for c, p in (("sketch.create", {"plane": "XY", "name": "S"}),
+                         ("sketch.line", {"points": [[0, 0], [self.W, 0], [self.W, self.H], [0, self.H]], "closed": True}), ("sketch.finish", {}),
+                         ("solid.extrude", {"sketch": "S", "profiles": [{"point": [200, 150]}], "distance": "5 mm", "operation": "new"})):
+                ok, r = s.execute(c, p)
+                assert ok, r
+            for flip in (False, True):
+                ok, r = s.execute("solid.chamfer", dict(sizes, edges=[edge], body=list(s.bodies())[0], flip=flip))
+                assert ok, r
+                b = list(s.bodies().values())[0]
+                truth[flip] = {"volume": b["volume_mm3"], "center": b["center_of_mass"]}
+                s.undo()
+        finally:
+            s.close()
+        self.assertGreater(math.dist(truth[False]["center"], truth[True]["center"]), 5e-4)
+        for flip in (False, True):
+            chamfer = {"index": 2, "name": "Chamfer1", "type": "ChamferFeature", "component": "c", "after": {"c/plate": truth[flip]},
+                       "feature": {"bodies": ["c/plate"], "sets": [{"kind": "TwoDistancesChamferEdgeSet", "edges": [edge], "edge_bodies": ["c/plate"],
+                                                                    "distanceOne": "1 mm", "distanceTwo": "3 mm"}]}}
+            text = "\n".join(build.build(design(self.plate() + [chamfer]), os.path.join(self.d, "out.sc"), CLI))
+            self.assertIn(" 0 failed", text)
+            s = build.Session(CLI, self.d)
+            try:
+                s.execute("doc.open", {"path": os.path.join(self.d, "out.sc")})
+                got = list(s.bodies().values())[0]["center_of_mass"]
+            finally:
+                s.close()
+            self.assertLess(math.dist(got, truth[flip]["center"]), 1e-5, text)
+
+    def test_a_copy_that_is_missing_is_not_called_a_match(self):
+        occ = [{"component": "c", "occurrence": "c:1", "matrix": I}, {"component": "c", "occurrence": "c:2", "matrix": I[:3] + [50] + I[4:]}]
+        text, _, bodies = self.run_build(occurrences=occ)
+        self.assertIn("all match Fusion", text)
+        self.assertEqual(len(bodies), 2)
+        real = build.Session.execute
+        with mock.patch.object(build.Session, "execute", lambda s, c, p: (False, "no") if c == "occurrence.copy" else real(s, c, p)):
+            text, _, bodies = self.run_build(occurrences=occ)
+        self.assertEqual(len(bodies), 1)
+        self.assertIn("final bodies: a copy of c is missing or not in its place", text)
+
+    def test_a_small_change_by_a_step_fusion_does_not_show(self):
+        """A step Fusion's API gives no feature for, which changes less than 0.2 % of a body."""
+        for kind in ("NoneType", "Occurrence"):
+            text, asked, bodies = self.run_build({"index": 2, "name": "Emboss1", "type": kind, "component": "c", "after": self.holed})
+            self.assertEqual(asked, [2], text)
+            self.assertIn("FUSION RESULT (no history) step 2 Emboss1", text)
+            self.assertAlmostEqual(list(bodies.values())[0], self.holed["c/plate"]["volume"], places=2)
+
+    def test_a_joint_on_a_linked_design_is_no_failure(self):
+        moved = I[:3] + [50] + I[4:]
+        joint = {"index": 2, "name": "Rigid1", "type": "Joint", "feature": {"bodies": []}, "placements_before": {"Plate": I}, "placements_after": {"Plate": moved}}
+        text, bodies = self.linked([moved], name="joint.sc", extra=joint)
+        self.assertIn(" 0 failed", text)
+        self.assertIn("all match Fusion", text)
+        self.assertNotIn("Rigid1", text)
+        self.assertEqual(sorted(round(b["center_of_mass"][0]) for b in bodies.values()), [-15, 150, 650])
+
+    def linked(self, matrices, exporter=None, name="both.sc", make=True, extra=None, **more):
         """A design with its own plate and one placement of a linked one per matrix: (report, bodies of the saved file)."""
         self.run_build()
         if os.path.exists(os.path.join(self.d, "Plate.sc")):
@@ -494,6 +576,9 @@ class Geometry(unittest.TestCase):
                extrude(1, "S0", ["C0", "C1", "C2", "C3"], [200, 150], "new", self.full)]
         after = dict(self.full, **{"Plate/plate": {"volume": 1.0, "center": [0, 0, 0]}})
         steps = own + [{"index": 2 + i, "name": "Plate:%d" % i, "type": "Occurrence", "component": "Plate", "linked": "Plate", "after": after} for i in range(len(occ))]
+        if extra:  # a step that moves the linked design
+            steps[-1]["after"] = dict(self.full, **{"Plate/plate": {"volume": 1.0, "center": [-500, 0, 0]}})
+            steps.append(dict(extra, index=len(steps), after=after))
         # and a step after them, so that they are checked
         n = len(steps)
         after = dict(after, **{"c/late": {"volume": 500.0, "center": [-15, 5, 2.5]}})

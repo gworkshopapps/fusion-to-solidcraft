@@ -8,9 +8,6 @@ so the shape is right without them.
 import math
 import re
 
-ROOT = None  # set per design: the root component's name
-
-
 # Fusion's feet-and-inches form: 1'-6 1/2" is 1 ft 6.5 in, not 1 ft minus 6.5 in.
 FT_IN = re.compile(r"""(\d+(?:\.\d+)?)\s*'\s*-\s*(\d+(?:\.\d+)?(?:\s+\d+/\d+)?|\d+/\d+)\s*\"""")
 NAME_KEYS = {"name", "body", "bodies", "targets", "target", "tools", "component", "new_name", "body_name", "material", "comment"}
@@ -104,8 +101,6 @@ class Translator:
         self.links = set()  # the linked placements inserted so far
         self.left_out = set()  # linked designs the person chose not to export
         self.features = {}  # (component, Fusion feature name) -> SolidCraft feature name
-        global ROOT
-        ROOT = data["document"].split(" v")[0]
 
     def emit(self, command, params, optional=False, **meta):
         params = feet_inches(params)
@@ -145,11 +140,12 @@ class Translator:
                     self.sketch(s["sketch"])
                 elif t == "Occurrence" and s.get("linked"):
                     self.linked(s)
-                elif t == "Occurrence":
-                    # Bodies moved into a new component (Create Components from Bodies).
-                    self.moved_bodies(prev, after)
-                elif t in ("Occurrence", "Snapshot", None, "NoneType", "ConstructionPlane", "ConstructionAxis", "ConstructionPoint"):
-                    pass
+                elif t in ("Occurrence", None, "NoneType", "ConstructionPlane", "ConstructionAxis", "ConstructionPoint"):
+                    # Nothing to tell SolidCraft, unless bodies went into a new component (Create
+                    # Components from Bodies). A step Fusion's API doesn't show can still change a body.
+                    if t == "Occurrence":
+                        self.moved_bodies(prev, after)
+                    broken = True
                 else:
                     handler = getattr(self, "f_" + t, None)
                     f = s.get("feature", {})
@@ -562,21 +558,22 @@ class Translator:
         before, now = s.get("placements_before"), s.get("placements_after")
         if before is None or now is None:
             return self.fallback(s, new, after)
-        moved = False
+        moved, linked = False, self.linked_components()  # a linked design is placed where it ends up
         for comp, m1 in now.items():
             m0 = before.get(comp)
-            if m0 is None or max(abs(a - b) for a, b in zip(m0, m1)) < 1e-9:
+            if comp in linked or m0 is None or max(abs(a - b) for a, b in zip(m0, m1)) < 1e-9:
                 continue
             bodies = [k for k in self.prev if k.split("/", 1)[0] == comp]
             if bodies:
                 d = mul(mat4(m1), invert_rigid(mat4(m0)))
                 self.move(bodies, [v for row in d for v in row], new)
                 moved = True
-        if not moved and any(k in after and self.prev.get(k, {}).get("center") != after[k].get("center") for k in self.prev):
+        if not moved and any(k in after and k.split("/", 1)[0] not in linked and self.prev[k].get("center") != after[k].get("center") for k in self.prev):
             return self.fallback(s, new, after)
 
     f_AsBuiltJoint = f_Joint
     f_RigidGroup = f_Joint
+    f_Snapshot = f_Joint  # a captured position
 
     def move(self, bodies, m, new):
         """Move bodies by a row-major 4x4 (translation in cm)."""
@@ -781,8 +778,10 @@ class Translator:
                       angle=f.get("angle") or "360 deg", name=self.fname(s))
         if f.get("symmetric"):
             params["alignment"] = "center"
-        rev = dict(params, axis={"origin": ax["origin"], "dir": [-c for c in ax["dir"]]})
-        self.emit("solid.pattern.circular", params, new=new, tries=[rev], delta=self.delta(after))
+        # All the way round is the same either way; else the other way is tried when it is nearer Fusion's.
+        full = "".join(str(params["angle"]).split()) == "360deg"
+        rev = None if full else dict(params, axis={"origin": ax["origin"], "dir": [-c for c in ax["dir"]]})
+        self.emit("solid.pattern.circular", params, new=new, tries=[rev] if rev else None, delta=self.delta(after))
 
     def f_RevolveFeature(self, s, f, new, gone, after):
         sketch, profs, points = self.profiles(f)
@@ -828,7 +827,8 @@ class Translator:
 
     def fallback(self, s, new, after):
         """A step SolidCraft has no command for here: its result comes in as a solid."""
-        bodies = changed(self.prev, after)
+        linked = self.linked_components()  # theirs come with their own design
+        bodies = [k for k in changed(self.prev, after) if k.split("/", 1)[0] not in linked]
         self.emit("fusion.fallback", {"bodies": bodies}, step_name=s["name"], kind=s.get("type"))
         self.note("%s (%s): %s" % (s["name"], s.get("type"), "carried over as a solid, without its history" if bodies or "error" in s
                                    else "left out, it changes no body's volume"))

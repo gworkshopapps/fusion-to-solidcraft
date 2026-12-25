@@ -233,9 +233,8 @@ def read_sketch(design, sk):
         except Exception:
             pass
         dims.append(d)
-    profiles = [profile_ref(pr) for pr in sk.profiles]
     return {"name": sk.name, "frame": sketch_frame(design, sk), "points": points, "curves": curves,
-            "constraints": cons, "dimensions": dims, "profiles": profiles, "ids": ids}
+            "constraints": cons, "dimensions": dims, "ids": ids}
 
 
 def curve_index(sk, entity):
@@ -904,7 +903,7 @@ def bodies_now(design):
     return out
 
 
-JOINTS = ("Joint", "AsBuiltJoint", "RigidGroup")
+JOINTS = ("Joint", "AsBuiltJoint", "RigidGroup", "Snapshot")  # steps that move components
 
 
 def placements(design):
