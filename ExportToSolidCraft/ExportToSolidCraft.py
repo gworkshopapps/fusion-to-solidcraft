@@ -123,6 +123,7 @@ def show_file(path):
 
 
 def reveal(path):
+    path = os.path.normpath(path)  # Explorer takes no forward slashes
     if platform.system() == "Darwin":
         subprocess.Popen(["open", path] if os.path.isdir(path) else ["open", "-R", path])
     elif os.name != "nt":

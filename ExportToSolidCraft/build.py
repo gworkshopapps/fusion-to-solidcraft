@@ -751,8 +751,10 @@ def build(data, out, cli=DEFAULT_CLI, check_every_step=True, exporter=None, tick
                 continue
             if c["command"] == "component.insert_design" and isinstance(r, dict):
                 s.linked.update(r.get("created_bodies", []))
-            if c.get("then_move") and isinstance(r, dict) and r.get("occurrence") is not None:
-                ok2, r2 = s.execute("occurrence.move", {"occurrence": r["occurrence"], "matrix": c["then_move"], "space": "world"})
+            if c.get("then_move"):
+                ok2, r2 = False, "SolidCraft did not say which placement it made"
+                if isinstance(r, dict) and r.get("occurrence") is not None:
+                    ok2, r2 = s.execute("occurrence.move", {"occurrence": r["occurrence"], "matrix": c["then_move"], "space": "world"})
                 if not ok2:
                     failed.append("placing %s: %s" % (c["params"].get("component") or c["params"]["name"], str(r2)[:200]))
                     if c["command"] == "component.insert_design":

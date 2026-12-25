@@ -649,6 +649,11 @@ def read_feature(design, f, sketches):
             d["orientation"] = f.orientation
         except Exception:
             pass
+        try:  # a twist need not change the volume or the centre: the check would not see it missing
+            if abs(f.twistAngle.value) > 1e-12:
+                d["twist"] = expr(f.twistAngle)
+        except Exception:
+            pass
         return d
     if t in ("FilletFeature", "ChamferFeature"):
         return read_blend(design, f, t)

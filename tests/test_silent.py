@@ -375,6 +375,17 @@ class Commands(unittest.TestCase):
         moves = [c["params"] for c in t.run() if c["step"] == 1]
         self.assertEqual([(m["bodies"], m["translate"]) for m in moves], [(["c/rod"], ["50 mm", "0 mm", "0 mm"])])
 
+    def test_a_twisted_sweep_comes_in_as_fusions_result(self):
+        """A bar twisted about its own middle has the volume and centre of a straight one."""
+        def commands(**more):
+            prof = {"sketch": "A", "loops": [{"outer": True, "curves": ["C0"]}], "point": [0, 0]}
+            f = dict({"operation": "new", "profiles": [prof], "path_sketch": "B", "path": ["C0"], "bodies": ["c/bar"]}, **more)
+            after = {"c/bar": {"volume": 100.0, "center": [0, 0, 5]}}
+            t = translate.Translator(design([{"index": 0, "name": "Sweep1", "type": "SweepFeature", "feature": f, "after": after}]))
+            return [c["command"] for c in t.run() if c["step"] == 0]
+        self.assertEqual(commands(), ["solid.sweep"])
+        self.assertEqual(commands(twist="90 deg"), ["fusion.fallback"])
+
     def test_a_pattern_all_the_way_round_is_built_once(self):
         """The other way round is only another way for part of a circle."""
         def tries(angle):
@@ -553,6 +564,13 @@ class Geometry(unittest.TestCase):
         with mock.patch.object(build.Session, "execute", lambda s, c, p: (False, "no") if c == "occurrence.copy" else real(s, c, p)):
             text, _, bodies = self.run_build(occurrences=occ)
         self.assertEqual(len(bodies), 1)
+        self.assertIn("final bodies: a copy of c is missing or not in its place", text)
+
+        def silent(s, c, p):  # the copy is made, but SolidCraft doesn't say which placement it is
+            ok, r = real(s, c, p)
+            return (ok, {k: v for k, v in r.items() if k != "occurrence"}) if c == "occurrence.copy" else (ok, r)
+        with mock.patch.object(build.Session, "execute", silent):
+            text, _, bodies = self.run_build(occurrences=occ)
         self.assertIn("final bodies: a copy of c is missing or not in its place", text)
 
     def test_a_small_change_by_a_step_fusion_does_not_show(self):

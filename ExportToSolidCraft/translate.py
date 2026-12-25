@@ -659,7 +659,7 @@ class Translator:
 
     def f_SweepFeature(self, s, f, new, gone, after):
         sketch, profs, points = self.profiles(f)
-        if not profs or not f.get("path_sketch") or None in f["path"]:
+        if not profs or not f.get("path_sketch") or None in f["path"] or f.get("twist"):
             return self.fallback(s, new, after)
         params = {"sketch": sketch, "profiles": profs, "path_sketch": self.sketch_names.get(f["path_sketch"], f["path_sketch"]),
                   "path": f["path"], "operation": "new" if f["operation"].startswith("new") else f["operation"], "name": self.fname(s)}
